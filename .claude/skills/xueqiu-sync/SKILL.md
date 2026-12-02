@@ -171,8 +171,10 @@ far, as hints, not rules:
 - Two posts ten hours apart (11-25 and 11-26) both stayed under 100. Merge
   same-day thoughts into one post; use a comment for a short follow-up.
 - `$TQQQ$`-style stock tags (they put a post on the stock's discussion page)
-  have been tried once, with unrelated names; tagging the post's actual
-  symbols is an untested experiment worth one post.
+  have been tried once, with unrelated names. Tagging the post's actual
+  symbols was first tried on 2026-12-02 (`$TQQQ$ $QQQ$`, with Anthropic
+  in the title; logged in `experiments.json`). Judge it around 12-09 and
+  record the result here before repeating it.
 
 ### 6. Review, then save as draft
 
@@ -237,13 +239,21 @@ long-form editor, which **autosaves to drafts** — there is no save button:
    doubling it (reload to discard). Copy only after the editor's `img`
    count matches the live post's: images load late, and copying early
    republishes the post without them.
-5. Upload the image **last**, through the first `type=file` input (the
+5. Stock tags, if the post carries any, go in before the image. Click the
+   end of the last paragraph, press `End Enter`, then click the toolbar's
+   `$` button (tooltip 添加股票) and pick the stock from the list that
+   opens (type a code into its box if it is not listed). The editor
+   inserts a blue tag such as `$纳指3X做多-ProShares(TQQQ)$`; plain typed
+   `$TQQQ$` text is not a tag. Repeat for each symbol, read the last line
+   back, and confirm `tagsForWeb` on the live post (the timeline
+   call under 7. Track how posts do) lists them, e.g. `";TQQQ,QQQ"`.
+6. Upload the image **last**, through the first `type=file` input (the
    toolbar image button) with the file-upload tool — it lands at the cursor.
    Placing the cursor before an existing image does not work, so do not
    upload first. Xueqiu watermarks it with the account name.
-6. Wait for `已经保存至草稿` and the `草稿 (N)` counter to go up, then open
+7. Wait for `已经保存至草稿` and the `草稿 (N)` counter to go up, then open
    https://mp.xueqiu.com/draft/long and confirm the title is listed as 未发布.
-7. Close the tabs you opened.
+8. Close the tabs you opened.
 
 **Publishing** (only when the owner has said so in chat, for those posts):
 the 发布 button does not respond to a ref click. Click it at its position in
