@@ -46,10 +46,32 @@ EXTERNAL_FLOW_TYPES = ("bank transfer deposits", "asset transfer")
 OTHER_RESULT_TYPES = ("adr fee", "scrip fee", "corporate action service fee", "other")
 
 
+def _unlabelled_transfer(flows: pd.DataFrame) -> pd.Series:
+    """Deposits and withdrawals Futu files as "Others" with no remark.
+
+    The API gives them no type of their own -- the label trade settlements
+    carry too -- but they settle on the day they clear, while fills settle a
+    day or two later. Checked against the app's 出入金记录 for 2026: the
+    same-day rows are exactly its deposits (HKD 24,571 on 11-25, USD 1,024
+    on 09-07, ...) and nothing else.
+    """
+    if "settlement_date" not in flows:
+        return pd.Series(False, index=flows.index)
+    kind = flows["cashflow_type"].astype(str).str.lower()
+    remark = (
+        flows["remark"].fillna("").astype(str).str.strip()
+        if "remark" in flows
+        else pd.Series("", index=flows.index)
+    )
+    same_day = flows["settlement_date"].astype(str) == flows["clearing_date"].astype(str).str[:10]
+    return (kind == "others") & remark.isin(["", "N/A"]) & same_day
+
+
 def _external(flows: pd.DataFrame) -> pd.Series:
     kind = flows["cashflow_type"].astype(str).str.lower()
     remark = flows["remark"].astype(str) if "remark" in flows else pd.Series("", index=flows.index)
-    return kind.isin(EXTERNAL_FLOW_TYPES) & ~remark.str.contains("IPO", na=False)
+    labelled = kind.isin(EXTERNAL_FLOW_TYPES) & ~remark.str.contains("IPO", na=False)
+    return labelled | _unlabelled_transfer(flows)
 
 
 def _other_result(flows: pd.DataFrame) -> pd.Series:

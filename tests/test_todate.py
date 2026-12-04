@@ -126,3 +126,45 @@ def test_no_rebuild_without_the_year_end_price_or_when_the_book_disagrees():
     deals = _deals([("US.X", "BUY", 10, 100.0, "2025-06-01 10:00:00")])
     assert _rebuild(deals, [("US.X", 10, 1300.0)], {}) is None
     assert _rebuild(deals, [("US.X", 12, 1560.0)], {"US.X": 110.0}) is None
+
+
+def _raw_flows(rows):
+    return pd.DataFrame(
+        [
+            {
+                "clearing_date": d,
+                "settlement_date": settle,
+                "cashflow_type": "Others",
+                "amount": a,
+                "direction": "IN" if a > 0 else "OUT",
+                "currency": cur,
+                "remark": "",
+            }
+            for d, settle, cur, a in rows
+        ]
+    )
+
+
+def test_an_unlabelled_flow_settling_the_day_it_clears_is_a_deposit():
+    # As the API returned 2026-11-25: two deposits settle that day, the fills
+    # cleared with them settle on 11-27.
+    snaps = _snaps([("2026-11-20", 20000), ("2026-11-30", 25000)])
+    flows = _raw_flows(
+        [
+            ("2026-11-25", "2026-11-25", "HKD", 7800),
+            ("2026-11-25", "2026-11-25", "USD", 157.11),
+            ("2026-11-25", "2026-11-27", "USD", 2017),
+            ("2026-11-25", "2026-11-27", "USD", -4181),
+        ]
+    )
+    nav = todate.nav_change(snaps, flows, FX({"HKD": 1 / 7.8}, "USD"), "2026-11-21", "2026-11-30")
+    assert nav["external"] == 1157.11
+    assert nav["pnl"] == 3842.89
+
+
+def test_a_withdrawal_is_taken_out_too():
+    snaps = _snaps([("2025-09-01", 30000), ("2025-09-30", 20000)])
+    flows = _raw_flows([("2025-09-26", "2025-09-26", "USD", -11000)])
+    nav = todate.nav_change(snaps, flows, FX({}, "USD"), "2025-09-02", "2025-09-30")
+    assert nav["external"] == -11000
+    assert nav["pnl"] == 1000
