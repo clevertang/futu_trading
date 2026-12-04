@@ -233,7 +233,7 @@ def to_date_lines(td: dict) -> list[str]:
             ext = (
                 f"，期间出入金 {nav['external']:+,.2f} 已扣除"
                 if nav["external"]
-                else "，期间无出入金"
+                else "，未识别到出入金"
             )
             how = (
                 f"按年初持仓重建，年初净资产 {nav['start']:,.2f} 为倒推；"
