@@ -1,0 +1,267 @@
+"""Daily leverage-rule check: mail the owner when the account drifts from the rule.
+
+Runs after the daily sync (scripts/daily_report.sh), on the main database:
+the signal's daily closes and the day's position snapshot are both there.
+Mails on three events -- the trend state switching, actual beta more than
+``drift`` away from the target, and the index fall to a call below
+``min_fall_to_call`` -- at most once per event per week unless it gets
+clearly worse, plus a weekly summary after the configured weekday's session.
+
+Nothing here can trade; the mail states numbers and a share count, not orders.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import date, datetime
+from pathlib import Path
+
+import pandas as pd
+
+from . import notify
+from .analysis import build_report
+from .analysis.fx import FX
+from .analysis.leverage import (
+    actual_beta,
+    market_state,
+    rebalance_hint,
+    settings,
+    target_beta,
+)
+from .storage import repo
+from .storage.db import Database
+
+log = logging.getLogger(__name__)
+
+REGIME_KEY = "lev_rule_regime"
+WORSE_DRIFT = 0.25  # re-mail the same week only when the gap grows this much
+WORSE_FALL = 0.05  # ... or the fall-to-call distance shrinks this much
+
+
+def _report_base(cfg) -> str | None:
+    rates = cfg.analysis.fx_rates or {}
+    return "USD" if "USD" in rates else None
+
+
+def _fx(cfg, base: str | None) -> FX:
+    a = cfg.analysis
+    fx = FX(a.fx_rates, a.base_currency)
+    return fx.rebase(base) if base else fx
+
+
+def _week(day: str) -> str:
+    y, w, _ = date.fromisoformat(day).isocalendar()
+    return f"{y}-W{w:02d}"
+
+
+def _short(code: str) -> str:
+    return code.split(".", 1)[-1]
+
+
+def evaluate(cfg, db: Database) -> dict | None:
+    """Everything the mail needs, computed from the main database. No writes."""
+    s = settings(getattr(cfg.analysis, "leverage_rule", None))
+    if s is None:
+        return None
+    kl = repo.klines(db, s["signal"])
+    if kl.empty:
+        return {"settings": s, "error": f"没有 {s['signal']} 的日线"}
+    closes = pd.Series(kl["close"].to_numpy(), index=kl["time_key"].astype(str).str[:10])
+    prev_raw = db.get_state(REGIME_KEY)
+    prev = None if prev_raw is None else prev_raw == "above"
+    state = market_state(closes, prev, s)
+    if state is None:
+        return {"settings": s, "error": f"{s['signal']} 日线不足 {s['ma_days']} 天"}
+
+    base = _report_base(cfg)
+    fx = _fx(cfg, base)
+    rep = build_report(db, cfg, base=base)
+    rates = cfg.analysis.margin_rates or {}
+    holdings = (rep.get("portfolio") or {}).get("holdings_detail", [])
+    net = (rep.get("equity") or {}).get("total_assets")
+    actual = actual_beta(holdings, rep.get("options_monitor"), net, rates, fx, state["vol"])
+    target = target_beta(state["above"], state["vol"], s)
+    hint = (
+        rebalance_hint(
+            actual["beta"],
+            target,
+            net,
+            holdings,
+            rates,
+            fx,
+            s["signal"],
+            signal_price=state["close"],
+        )
+        if actual
+        else []
+    )
+    return {
+        "settings": s,
+        "state": state,
+        "target": target,
+        "actual": actual,
+        "net_assets": net,
+        "base": rep.get("base_currency") or fx.base,
+        "fall_to_call": (rep.get("margin_model") or {}).get("index_fall_to_call"),
+        "hint": hint,
+    }
+
+
+def due_events(ev: dict, db: Database, force_summary: bool = False) -> list[dict]:
+    """The events worth a mail this run, each with the state key it is filed under."""
+    s, state = ev["settings"], ev["state"]
+    week = _week(state["date"])
+    out = []
+    if state["switched"]:
+        out.append({"kind": "regime", "key": f"lev_rule_regime_sent:{state['date']}", "value": "1"})
+    fall = ev["fall_to_call"]
+    if fall is not None and fall < s["min_fall_to_call"]:
+        key = f"lev_rule_fall:{week}"
+        last = db.get_state(key)
+        if last is None or fall <= float(last) - WORSE_FALL:
+            out.append({"kind": "fall", "key": key, "value": f"{fall:.4f}"})
+    if ev["actual"]:
+        gap = ev["actual"]["beta"] - ev["target"]
+        if abs(gap) > s["drift"]:
+            key = f"lev_rule_drift:{week}:{'high' if gap > 0 else 'low'}"
+            last = db.get_state(key)
+            if last is None or abs(gap) >= float(last) + WORSE_DRIFT:
+                out.append({"kind": "drift", "key": key, "value": f"{abs(gap):.4f}"})
+    key = f"lev_rule_summary:{week}"
+    weekday = date.fromisoformat(state["date"]).weekday()
+    if force_summary or (weekday >= s["summary_weekday"] and db.get_state(key) is None):
+        out.append({"kind": "summary", "key": key, "value": state["date"]})
+    return out
+
+
+def compose(ev: dict, events: list[dict], now: datetime) -> tuple[str, str]:
+    s, st, base = ev["settings"], ev["state"], ev["base"]
+    act = ev["actual"]["beta"] if ev["actual"] else None
+    tgt, fall = ev["target"], ev["fall_to_call"]
+    kinds = {e["kind"] for e in events}
+    side = "上方" if st["above"] else "下方"
+    sig = _short(s["signal"])
+    act_s = f"{act:.2f}x" if act is not None else "—"
+    if "regime" in kinds:
+        verb = "站上" if st["above"] else "跌破"
+        subject = f"【ftrade】杠杆规则：{sig} {verb} 200 日均线，目标 {tgt:.2f}x（现在 {act_s}）"
+    elif "fall" in kinds:
+        subject = f"【ftrade】杠杆规则：离追保 {notify._pct(fall)}，低于底线 {notify._pct(s['min_fall_to_call'])}"
+    elif "drift" in kinds:
+        word = "偏高" if act > tgt else "偏低"
+        subject = f"【ftrade】杠杆规则：实际 {act_s}，目标 {tgt:.2f}x，{word} {abs(act - tgt):.2f}x"
+    else:
+        subject = f"【ftrade】杠杆周报：实际 {act_s} / 目标 {tgt:.2f}x"
+
+    p = s["above"] if st["above"] else s["below"]
+    lines = [
+        f"行情日期：{st['date']}（纽约收盘）　发送：{now:%Y-%m-%d %H:%M}",
+        "",
+        "【市场状态】",
+        f"{sig} 收盘 {st['close']:.2f}，{s['ma_days']} 日均线 {st['ma']:.2f}，"
+        f"偏离 {st['gap'] * 100:+.1f}%：均线{side}"
+        f"（连续 {s['confirm_days']} 天超出 ±{s['band'] * 100:.0f}% 才切换）",
+        f"{s['vol_days']} 日实际波动率（年化）：{st['vol'] * 100:.1f}%",
+        f"规则目标：均线{side} → min({p['cap']:.2f}, {p['vol_target'] * 100:.0f}% ÷ "
+        f"{st['vol'] * 100:.1f}%) = {tgt:.2f}x",
+        "",
+        f"【账户（{base}）】",
+        f"净资产：{notify._money(ev['net_assets'], base)}",
+        f"实际指数杠杆：{act_s}",
+    ]
+    parts = (ev["actual"] or {}).get("parts", [])
+    if any("delta" in p for p in parts):
+        # A short call near the money cuts beta by its delta today, but it is
+        # gone (or the shares are) at expiry; show the book without it too.
+        stock_only = sum(p["beta_contribution"] for p in parts if "delta" not in p)
+        lines.append(f"不计期权（期权到期或被行权前后会接近这个数）：{stock_only:.2f}x")
+    for part in (ev["actual"] or {}).get("parts", []):
+        extra = f"（按 {part['beta']:g} 倍计）" if part["beta"] != 1 else ""
+        if "delta" in part:
+            extra = f"（Delta {part['delta']:.2f}/股）"
+        lines.append(f"  - {_short(part['code'])} {part['beta_contribution']:+.2f}x{extra}")
+    lines.append(
+        f"离追保（指数再跌）：{notify._pct(fall)}（底线 {notify._pct(s['min_fall_to_call'])}）"
+    )
+    lines += ["", "【回到目标大约需要】"]
+    if act is None or abs(act - tgt) <= s["drift"]:
+        lines.append(f"偏差在 ±{s['drift']:.2f}x 以内，不需要调整。")
+    elif ev["hint"]:
+        lines += [
+            f"- {h['side']} {_short(h['code'])} 约 {h['shares']} 股（现价 {h['price']:.2f}）"
+            for h in ev["hint"]
+        ]
+        if act < tgt:
+            lines.append("  加仓前请确认融资额度（初始保证金）够用。")
+    else:
+        lines.append("算不出股数（缺少现价）。")
+    lines += [
+        "",
+        "以上是按规则和配置里的保证金率算出的数字，不是交易建议；下单请在富途 App 里自己操作。",
+    ]
+    return subject, "\n".join(lines)
+
+
+def _log_line(path: Path, now: datetime, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.write(f"{now:%Y-%m-%d %H:%M} | {text}\n")
+
+
+def run_leverage_check(
+    cfg,
+    db: Database,
+    now: datetime,
+    sender=notify.send_mail,
+    dry_run: bool = False,
+    force_summary: bool = False,
+    log_path: Path = Path("reports/leverage_rule.log"),
+    echo=print,
+) -> int:
+    """One check. Returns 1 only when a due mail failed to send."""
+    ev = evaluate(cfg, db)
+    if ev is None:
+        log.info("未配置 analysis.leverage_rule，跳过杠杆规则检查")
+        return 0
+    if "error" in ev:
+        log.warning("杠杆规则检查跳过：%s", ev["error"])
+        _log_line(log_path, now, f"跳过：{ev['error']}")
+        return 0
+
+    events = due_events(ev, db, force_summary=force_summary)
+    st, act = ev["state"], ev["actual"]
+    _log_line(
+        log_path,
+        now,
+        f"{st['date']} {'上方' if st['above'] else '下方'} 偏离 {st['gap'] * 100:+.1f}% "
+        f"波动 {st['vol'] * 100:.1f}% | 目标 {ev['target']:.2f}x 实际 "
+        f"{act['beta']:.2f}x" + (f" | 发信 {','.join(e['kind'] for e in events)}" if events else "")
+        if act
+        else "实际杠杆算不出（缺净资产）",
+    )
+    subject, body = compose(ev, events, now)
+    if dry_run:
+        echo(subject + "\n\n" + body)
+        return 0
+    if events:
+        a = cfg.analysis.margin_alert or {}
+        if not a.get("email_to") or not a.get("smtp_user"):
+            log.warning("analysis.margin_alert 缺少 email_to / smtp_user，杠杆提醒无法发信")
+            return 1
+        try:
+            sender(
+                a["email_to"],
+                a["smtp_user"],
+                subject,
+                body,
+                service=a.get("keychain_service", notify.DEFAULT_SERVICE),
+            )
+        except Exception as exc:
+            log.error("杠杆提醒邮件发送失败：%s", exc)
+            _log_line(log_path, now, f"发信失败：{type(exc).__name__}")
+            return 1  # nothing recorded: the next run tries again
+        for e in events:
+            db.set_state(e["key"], e["value"])
+        log.info("已发送杠杆提醒：%s", subject)
+    db.set_state(REGIME_KEY, "above" if st["above"] else "below")
+    return 0

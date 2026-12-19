@@ -58,6 +58,10 @@ class AnalysisConfig:
     # "email_to": ..., "smtp_user": ..., "keychain_service": "tangxin-client"}.
     # Empty disables it. Needs margin_rates.
     margin_alert: dict = field(default_factory=dict)
+    # Market-state leverage rule (analysis/leverage.py): target index beta from
+    # the signal's 200-day average and realized volatility, mailed through the
+    # margin_alert mail settings. Keys override leverage.DEFAULTS; empty disables.
+    leverage_rule: dict = field(default_factory=dict)
 
 
 @dataclass

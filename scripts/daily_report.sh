@@ -57,4 +57,8 @@ fi
 
   "$FTRADE" sync --cash-flow || { echo "sync failed, see above"; exit 1; }
   "$FTRADE" report --json "$JSON_FILE"
+  # Leverage rule: mails only when the trend state switches, the account
+  # drifts from the target, or the week's summary is due. Its own failure
+  # must not hide the report above, so it is reported and the run goes on.
+  "$FTRADE" leverage-check || echo "leverage-check failed, see above"
 } >> "$LOG_FILE" 2>&1

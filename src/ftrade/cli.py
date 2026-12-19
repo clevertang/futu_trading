@@ -297,6 +297,25 @@ def cmd_margin_watch(args, cfg) -> int:
             raise
 
 
+def cmd_leverage_check(args, cfg) -> int:
+    from datetime import datetime
+
+    from . import leverage_watch
+
+    now = datetime.now().astimezone()
+    log_path = project_root() / "reports" / "leverage_rule.log"
+    with _db(cfg) as db:
+        return leverage_watch.run_leverage_check(
+            cfg,
+            db,
+            now,
+            dry_run=args.dry_run,
+            force_summary=args.summary,
+            log_path=log_path,
+            echo=console.print,
+        )
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ftrade", description="富途只读持仓/交易分析平台")
     p.add_argument("-c", "--config", help="配置文件路径")
@@ -340,6 +359,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--opend-down", action="store_true", help=argparse.SUPPRESS)
     s.add_argument("--source", choices=["futu", "mock"], default="futu", help="数据源")
     s.set_defaults(func=cmd_margin_watch)
+
+    s = sub.add_parser("leverage-check", help="按均线+波动率规则检查杠杆，偏离时发邮件提醒")
+    s.add_argument("--dry-run", action="store_true", help="只打印邮件内容，不发信、不记状态")
+    s.add_argument("--summary", action="store_true", help="无论星期几都附上周报")
+    s.set_defaults(func=cmd_leverage_check)
 
     s_serve = sub.add_parser("serve", help="启动本地 Web 面板")
     s_serve.add_argument("--host", help="覆盖配置里的监听地址")

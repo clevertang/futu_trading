@@ -1,5 +1,5 @@
 #!/bin/bash
-# Schedule scripts/daily_report.sh for 08:30 on weekdays, under launchd.
+# Schedule scripts/daily_report.sh for 08:30 Monday-Saturday, under launchd.
 #
 #   scripts/install_launchd.sh            install (or reinstall) the job
 #   scripts/install_launchd.sh run        run it once now, as launchd would
@@ -22,7 +22,9 @@ DOMAIN="gui/$(id -u)"
 write_plist() {
   mkdir -p "$(dirname "$PLIST")" "$REPO_DIR/reports"
   local days=""
-  for d in 1 2 3 4 5; do
+  # Monday-Saturday at 08:30 Tokyo: each run follows one New York session, and
+  # Saturday's follows Friday's, when the leverage rule's weekly summary is due.
+  for d in 1 2 3 4 5 6; do
     days+="    <dict><key>Weekday</key><integer>$d</integer><key>Hour</key><integer>8</integer><key>Minute</key><integer>30</integer></dict>
 "
   done

@@ -1,0 +1,221 @@
+"""Market-state leverage rule: a target index beta from trend and volatility.
+
+The rule, backtested on the Nasdaq-100 1986-2026 before it was adopted:
+
+- trend: the signal ETF (QQQ) against its 200-day moving average. The state
+  only switches after ``confirm_days`` closes all sit more than ``band`` past
+  the average, so a close hovering on the line does not flip it daily;
+- volatility: realized volatility of the last ``vol_days`` daily returns,
+  annualized;
+- target beta = min(cap, vol_target / volatility), with a larger cap and
+  vol target above the average than below it.
+
+"Beta" here is index exposure per unit of net assets: a 3x ETF counts three
+times its market value (``beta`` in ``analysis.margin_rates``), and option
+contracts count by a Black-Scholes delta. Everything is a what-if on today's
+numbers: it states where the account sits against the rule and never trades.
+"""
+
+from __future__ import annotations
+
+import math
+from copy import deepcopy
+
+import pandas as pd
+
+from .fx import FX, currency_for_code
+from .instruments import parse_option
+
+DEFAULTS: dict = {
+    "signal": "US.QQQ",
+    "ma_days": 200,
+    "vol_days": 20,
+    "band": 0.01,
+    "confirm_days": 2,
+    "above": {"vol_target": 0.35, "cap": 2.25},
+    "below": {"vol_target": 0.20, "cap": 1.0},
+    # Mail when |actual - target| beta exceeds this.
+    "drift": 0.5,
+    # Mail when the index fall to a margin call is below this.
+    "min_fall_to_call": 0.25,
+    # Weekly summary after this New York weekday's session (Mon=0 ... Fri=4).
+    "summary_weekday": 4,
+}
+CONTRACT_SIZE = 100  # US equity options
+TRADING_DAYS = 252
+
+
+def settings(raw: dict | None) -> dict | None:
+    """The configured rule over the defaults, or None when it is not configured."""
+    if not raw:
+        return None
+    out = deepcopy(DEFAULTS)
+    for key, value in raw.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = {**out[key], **value}
+        else:
+            out[key] = value
+    return out
+
+
+def market_state(closes: pd.Series, prev_above: bool | None, s: dict) -> dict | None:
+    """Trend and volatility of the signal from daily closes (oldest first).
+
+    `prev_above` is the state recorded by the previous run; None on the first
+    run, when the side of the average alone decides.
+    """
+    closes = closes.dropna().astype(float)
+    if len(closes) < max(s["ma_days"], s["vol_days"] + 1):
+        return None
+    ma = closes.rolling(s["ma_days"]).mean()
+    gaps = (closes / ma - 1).dropna()
+    recent = gaps.tail(s["confirm_days"])
+    gap = float(gaps.iloc[-1])
+    if len(recent) == s["confirm_days"] and (recent > s["band"]).all():
+        above = True
+    elif len(recent) == s["confirm_days"] and (recent < -s["band"]).all():
+        above = False
+    else:
+        above = prev_above if prev_above is not None else gap > 0
+    returns = closes.pct_change().dropna().tail(s["vol_days"])
+    vol = float(returns.std() * math.sqrt(TRADING_DAYS))
+    return {
+        "date": str(closes.index[-1])[:10],
+        "close": float(closes.iloc[-1]),
+        "ma": float(ma.iloc[-1]),
+        "gap": gap,
+        "vol": vol,
+        "above": bool(above),
+        "switched": prev_above is not None and bool(above) != prev_above,
+    }
+
+
+def target_beta(above: bool, vol: float, s: dict) -> float:
+    p = s["above"] if above else s["below"]
+    if vol <= 0:
+        return float(p["cap"])
+    return min(float(p["cap"]), float(p["vol_target"]) / vol)
+
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1 + math.erf(x / math.sqrt(2)))
+
+
+def option_delta(kind: str, spot: float, strike: float, years: float, sigma: float) -> float:
+    """Black-Scholes delta per share (rates ignored); intrinsic step at expiry."""
+    if years <= 0 or sigma <= 0:
+        itm = spot > strike if kind == "CALL" else spot < strike
+        return (1.0 if kind == "CALL" else -1.0) if itm else 0.0
+    d1 = (math.log(spot / strike) + sigma * sigma / 2 * years) / (sigma * math.sqrt(years))
+    return _norm_cdf(d1) if kind == "CALL" else _norm_cdf(d1) - 1.0
+
+
+def _beta_of(rates: dict, code: str) -> float:
+    r = (rates or {}).get(code) or {}
+    try:
+        return float(r.get("beta", 1.0))
+    except (TypeError, ValueError):
+        return 1.0
+
+
+def actual_beta(
+    holdings: list[dict],
+    options: list[dict],
+    net_assets: float,
+    rates: dict,
+    fx: FX,
+    index_vol: float,
+) -> dict | None:
+    """Index exposure over net assets, with the share each position adds.
+
+    `holdings` is portfolio.summary()'s holdings_detail (base currency);
+    `options` is open_option_positions(). An option's volatility is taken as
+    its underlying's beta times the index's realized volatility.
+    """
+    if not net_assets or net_assets <= 0:
+        return None
+    parts = []
+    for h in holdings or []:
+        code, value = h.get("code"), h.get("market_val_base")
+        if not code or parse_option(code) or value is None:
+            continue
+        b = _beta_of(rates, code)
+        parts.append({"code": code, "exposure": float(value) * b, "beta": b})
+    for o in options or []:
+        spot = o.get("underlying_price")
+        if not spot:
+            continue
+        b = _beta_of(rates, o["underlying"])
+        years = max(int(o.get("days_to_expiry") or 0), 0) / 365
+        delta = option_delta(o["kind"], float(spot), float(o["strike"]), years, b * index_vol)
+        sign = -1.0 if o["direction"] == "SHORT" else 1.0
+        shares = sign * float(o["qty"]) * CONTRACT_SIZE * delta
+        value = fx.to_base(shares * float(spot), currency_for_code(o["underlying"])) or 0.0
+        parts.append({"code": o["code"], "exposure": value * b, "beta": b, "delta": delta})
+    total = sum(p["exposure"] for p in parts)
+    for p in parts:
+        p["beta_contribution"] = p["exposure"] / net_assets
+    return {"beta": total / net_assets, "exposure": total, "parts": parts}
+
+
+def rebalance_hint(
+    actual: float,
+    target: float,
+    net_assets: float,
+    holdings: list[dict],
+    rates: dict,
+    fx: FX,
+    signal: str,
+    signal_price: float | None = None,
+) -> list[dict]:
+    """Share counts that would move the account from `actual` to `target` beta.
+
+    Reducing sells the highest-beta holding first (the 3x ETF before the
+    plain one); adding buys the signal ETF itself, the 1x way back in.
+    """
+    gap = (target - actual) * net_assets  # index exposure to add (<0: to remove)
+    rows: list[dict] = []
+    stocks = [
+        h
+        for h in holdings or []
+        if h.get("code")
+        and not parse_option(h["code"])
+        and float(h.get("qty") or 0) > 0
+        and h.get("last_price")
+    ]
+    if gap < 0:
+        left = -gap
+        for h in sorted(stocks, key=lambda h: -_beta_of(rates, h["code"])):
+            if left <= 0:
+                break
+            b = _beta_of(rates, h["code"])
+            per_share = (fx.to_base(float(h["last_price"]), h.get("currency")) or 0.0) * b
+            if per_share <= 0:
+                continue
+            shares = min(math.ceil(left / per_share - 1e-9), int(float(h["qty"])))
+            rows.append(
+                {
+                    "code": h["code"],
+                    "side": "卖出",
+                    "shares": shares,
+                    "price": float(h["last_price"]),
+                }
+            )
+            left -= shares * per_share
+    elif gap > 0:
+        held = {h["code"]: h for h in stocks}
+        h = held.get(signal)
+        price = float(h["last_price"]) if h else signal_price
+        cur = (h.get("currency") if h else None) or currency_for_code(signal)
+        if price:
+            per_share = fx.to_base(price, cur) or 0.0
+            if per_share > 0:
+                rows.append(
+                    {
+                        "code": signal,
+                        "side": "买入",
+                        "shares": int(gap // per_share),
+                        "price": price,
+                    }
+                )
+    return rows
