@@ -424,7 +424,11 @@ class SyncService:
         self.db.upsert("quote_status", [merged])
 
     def sync_klines(self, codes: list[str] | None = None) -> int:
-        codes = codes or quotable_codes(repo.held_codes(self.db))
+        if not codes:
+            # The leverage rule's signal is needed whether or not it is held.
+            rule = getattr(self.cfg.analysis, "leverage_rule", None) or {}
+            extra = [rule.get("signal", "US.QQQ")] if rule else []
+            codes = quotable_codes(list(dict.fromkeys(repo.held_codes(self.db) + extra)))
         if not codes:
             return 0
         codes, skipped = self._live_codes(codes)

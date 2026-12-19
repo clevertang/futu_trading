@@ -1,0 +1,305 @@
+"""Leverage rule: trend/vol state, target and actual beta, and the mail cadence."""
+
+from datetime import date, datetime, timedelta
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from ftrade import leverage_watch
+from ftrade.analysis import leverage
+from ftrade.analysis.fx import FX
+from ftrade.config import load_config
+from ftrade.gateway.mock import MockGateway
+from ftrade.storage.db import Database
+from ftrade.sync import SyncService
+
+S = leverage.settings({"signal": "US.QQQ"})
+RATES = {"US.TQQQ": {"initial": 0.5, "maintenance": 0.45, "beta": 3}, "US.QQQ": {}}
+FX_USD = FX({"USD": 1.0}, "USD")
+
+
+def _closes(values) -> pd.Series:
+    days = pd.bdate_range("2025-01-01", periods=len(values))
+    return pd.Series(values, index=days.strftime("%Y-%m-%d"))
+
+
+def _flat_then(tail: list[float]) -> pd.Series:
+    """200 closes at 100 with a small wiggle, then `tail`."""
+    base = [100 + (0.5 if i % 2 else -0.5) for i in range(200)]
+    return _closes(base + tail)
+
+
+def test_settings_disabled_when_empty_and_merges_nested():
+    assert leverage.settings({}) is None
+    s = leverage.settings({"above": {"cap": 2.0}})
+    assert s["above"] == {"vol_target": 0.35, "cap": 2.0}
+    assert s["below"]["cap"] == 1.0
+
+
+def test_state_needs_two_closes_past_the_band_to_switch():
+    # One close 3% under the average: not confirmed, the previous state holds.
+    st = leverage.market_state(_flat_then([101, 97]), prev_above=True, s=S)
+    assert st["above"] is True and st["switched"] is False
+    # Two closes beyond -1%: switches.
+    st = leverage.market_state(_flat_then([97, 96]), prev_above=True, s=S)
+    assert st["above"] is False and st["switched"] is True
+    # Hovering within the band keeps whatever it was.
+    st = leverage.market_state(_flat_then([99.6, 100.2]), prev_above=False, s=S)
+    assert st["above"] is False and st["switched"] is False
+
+
+def test_first_run_takes_the_side_of_the_average_without_a_switch():
+    st = leverage.market_state(_flat_then([100.4, 100.3]), prev_above=None, s=S)
+    assert st["above"] is True and st["switched"] is False
+
+
+def test_state_none_without_enough_history():
+    assert leverage.market_state(_closes([100.0] * 150), None, S) is None
+
+
+def test_volatility_is_annualized_stdev_of_last_20_returns():
+    rng = np.random.default_rng(0)
+    r = rng.normal(0, 0.02, 260)
+    closes = _closes(100 * np.cumprod(1 + r))
+    st = leverage.market_state(closes, None, S)
+    expected = pd.Series(r[-20:]).std() * np.sqrt(252)
+    assert st["vol"] == pytest.approx(expected, rel=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("above", "vol", "expected"),
+    [(True, 0.20, 1.75), (True, 0.10, 2.25), (False, 0.44, 0.20 / 0.44), (False, 0.15, 1.0)],
+)
+def test_target_beta(above, vol, expected):
+    assert leverage.target_beta(above, vol, S) == pytest.approx(expected)
+
+
+def test_option_delta_limits():
+    assert leverage.option_delta("CALL", 60, 50, 0, 0.5) == 1.0
+    assert leverage.option_delta("CALL", 40, 50, 0, 0.5) == 0.0
+    assert leverage.option_delta("PUT", 40, 50, 0, 0.5) == -1.0
+    assert 0.45 < leverage.option_delta("CALL", 50, 50, 30 / 365, 0.6) < 0.6
+
+
+def _holdings():
+    return [
+        {
+            "code": "US.QQQ",
+            "qty": 30,
+            "last_price": 680.0,
+            "currency": "USD",
+            "market_val_base": 20400.0,
+        },
+        {
+            "code": "US.TQQQ",
+            "qty": 315,
+            "last_price": 54.0,
+            "currency": "USD",
+            "market_val_base": 17010.0,
+        },
+        # Option rows in holdings are skipped; their exposure comes from `options`.
+        {
+            "code": "US.TQQQ261221C54000",
+            "qty": -2,
+            "last_price": 0.67,
+            "currency": "USD",
+            "market_val_base": -134.0,
+        },
+    ]
+
+
+def test_actual_beta_counts_3x_etf_three_times_and_nets_short_calls():
+    plain = leverage.actual_beta(_holdings(), [], 26400.0, RATES, FX_USD, 0.40)
+    assert plain["beta"] == pytest.approx((20400 + 3 * 17010) / 26400)
+    short = [
+        {
+            "code": "US.TQQQ261221C54000",
+            "underlying": "US.TQQQ",
+            "kind": "CALL",
+            "direction": "SHORT",
+            "qty": 2,
+            "strike": 54.0,
+            "days_to_expiry": 0,
+            "underlying_price": 60.0,  # in the money at expiry: delta 1
+        }
+    ]
+    hedged = leverage.actual_beta(_holdings(), short, 26400.0, RATES, FX_USD, 0.40)
+    assert hedged["beta"] == pytest.approx(plain["beta"] - 3 * 200 * 60.0 / 26400)
+    ev = {
+        "settings": S,
+        "state": {
+            "date": "2026-12-16",
+            "close": 680.0,
+            "ma": 690.0,
+            "gap": -0.0145,
+            "vol": 0.4,
+            "above": False,
+            "switched": False,
+        },
+        "target": 0.5,
+        "actual": hedged,
+        "net_assets": 26400.0,
+        "base": "USD",
+        "fall_to_call": 0.3,
+        "hint": [],
+    }
+    _, body = leverage_watch.compose(ev, [], datetime(2026, 12, 17, 8, 30))
+    assert f"不计期权（期权到期或被行权前后会接近这个数）：{plain['beta']:.2f}x" in body
+
+
+def test_actual_beta_none_without_net_assets():
+    assert leverage.actual_beta(_holdings(), [], 0, RATES, FX_USD, 0.4) is None
+
+
+def test_reduce_sells_the_3x_etf_first_then_the_plain_one():
+    hint = leverage.rebalance_hint(2.69, 0.0, 26400.0, _holdings(), RATES, FX_USD, "US.QQQ")
+    assert [h["code"] for h in hint] == ["US.TQQQ", "US.QQQ"]
+    assert hint[0]["shares"] == 315  # all of it, capped at what is held
+    assert hint[1]["shares"] == 30
+
+
+def test_small_reduce_stays_in_tqqq_and_rounds_up():
+    hint = leverage.rebalance_hint(2.0, 1.9, 10000.0, _holdings(), RATES, FX_USD, "US.QQQ")
+    # 1,000 of index exposure / (54 * 3) per share = 6.2 -> 7 shares.
+    assert hint == [{"code": "US.TQQQ", "side": "卖出", "shares": 7, "price": 54.0}]
+
+
+def test_add_buys_the_signal_etf_even_when_not_held():
+    hint = leverage.rebalance_hint(
+        0.5, 1.5, 10000.0, _holdings()[1:2], RATES, FX_USD, "US.QQQ", signal_price=500.0
+    )
+    assert hint == [{"code": "US.QQQ", "side": "买入", "shares": 20, "price": 500.0}]
+
+
+# ---------- the daily check against a synced mock account ----------
+
+
+class Outbox:
+    def __init__(self, fail=False):
+        self.mails, self.fail = [], fail
+
+    def __call__(self, to, user, subject, body, **kw):
+        if self.fail:
+            raise OSError("smtp down")
+        self.mails.append((subject, body))
+
+
+def _cfg(**rule):
+    cfg = load_config()
+    cfg.analysis.margin_alert = {"email_to": "me@example.com", "smtp_user": "me@example.com"}
+    cfg.analysis.leverage_rule = {"signal": "US.QQQ", **rule}
+    return cfg
+
+
+def _db(tmp_path, cfg, closes: list[float], last_day: date):
+    db = Database(tmp_path / "main.db")
+    SyncService(db, MockGateway(cfg), cfg).sync_all(full=True, with_klines=False)
+    days = [last_day - timedelta(days=len(closes) - 1 - i) for i in range(len(closes))]
+    with db.tx() as conn:
+        conn.execute("DELETE FROM klines WHERE code = 'US.QQQ'")
+    db.upsert(
+        "klines",
+        [
+            {
+                "code": "US.QQQ",
+                "time_key": f"{d} 00:00:00",
+                "close": c,
+                "open": c,
+                "high": c,
+                "low": c,
+                "volume": 0,
+            }
+            for d, c in zip(days, closes, strict=True)
+        ],
+    )
+    return db
+
+
+NOW = datetime(2026, 12, 17, 8, 30)
+WED = date(2026, 12, 16)
+FRI = date(2026, 12, 18)
+CALM_UP = [100 * 1.001**i for i in range(260)]  # steady rise: above the average, low vol
+
+
+def test_first_run_records_state_and_mails_on_drift(tmp_path):
+    cfg = _cfg(drift=0.01)
+    db = _db(tmp_path, cfg, CALM_UP, WED)
+    out = Outbox()
+    assert (
+        leverage_watch.run_leverage_check(cfg, db, NOW, sender=out, log_path=tmp_path / "l.log")
+        == 0
+    )
+    assert db.get_state("lev_rule_regime") == "above"
+    assert len(out.mails) == 1 and "杠杆规则" in out.mails[0][0]
+    assert "规则目标：均线上方 → min(2.25" in out.mails[0][1]
+    # Same numbers again the same week: no second mail.
+    assert (
+        leverage_watch.run_leverage_check(cfg, db, NOW, sender=out, log_path=tmp_path / "l.log")
+        == 0
+    )
+    assert len(out.mails) == 1
+
+
+def test_quiet_when_on_target_midweek(tmp_path):
+    cfg = _cfg(drift=50)  # never drifts
+    db = _db(tmp_path, cfg, CALM_UP, WED)
+    out = Outbox()
+    leverage_watch.run_leverage_check(cfg, db, NOW, sender=out, log_path=tmp_path / "l.log")
+    assert out.mails == []
+
+
+def test_friday_session_sends_the_weekly_summary_once(tmp_path):
+    cfg = _cfg(drift=50)
+    db = _db(tmp_path, cfg, CALM_UP, FRI)
+    out = Outbox()
+    for _ in range(2):
+        leverage_watch.run_leverage_check(cfg, db, NOW, sender=out, log_path=tmp_path / "l.log")
+    assert len(out.mails) == 1 and out.mails[0][0].startswith("【ftrade】杠杆周报")
+
+
+def test_regime_switch_mails_and_names_the_cross(tmp_path):
+    cfg = _cfg(drift=50)
+    db = _db(tmp_path, cfg, CALM_UP, WED)
+    db.set_state("lev_rule_regime", "below")
+    out = Outbox()
+    leverage_watch.run_leverage_check(cfg, db, NOW, sender=out, log_path=tmp_path / "l.log")
+    assert len(out.mails) == 1 and "站上 200 日均线" in out.mails[0][0]
+    assert db.get_state("lev_rule_regime") == "above"
+
+
+def test_failed_send_records_nothing_so_the_next_run_retries(tmp_path):
+    cfg = _cfg(drift=50)
+    db = _db(tmp_path, cfg, CALM_UP, WED)
+    db.set_state("lev_rule_regime", "below")
+    rc = leverage_watch.run_leverage_check(
+        cfg, db, NOW, sender=Outbox(fail=True), log_path=tmp_path / "l.log"
+    )
+    assert rc == 1
+    assert db.get_state("lev_rule_regime") == "below"
+    out = Outbox()
+    leverage_watch.run_leverage_check(cfg, db, NOW, sender=out, log_path=tmp_path / "l.log")
+    assert len(out.mails) == 1
+
+
+def test_dry_run_prints_and_writes_no_state(tmp_path):
+    cfg = _cfg(drift=0.01)
+    db = _db(tmp_path, cfg, CALM_UP, WED)
+    printed, out = [], Outbox()
+    leverage_watch.run_leverage_check(
+        cfg, db, NOW, sender=out, dry_run=True, echo=printed.append, log_path=tmp_path / "l.log"
+    )
+    assert out.mails == [] and len(printed) == 1
+    assert db.get_state("lev_rule_regime") is None
+
+
+def test_disabled_without_config(tmp_path):
+    cfg = _cfg()
+    cfg.analysis.leverage_rule = {}
+    db = _db(tmp_path, cfg, CALM_UP, WED)
+    out = Outbox()
+    assert (
+        leverage_watch.run_leverage_check(cfg, db, NOW, sender=out, log_path=tmp_path / "l.log")
+        == 0
+    )
+    assert out.mails == []
