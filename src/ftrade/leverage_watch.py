@@ -23,7 +23,10 @@ from .analysis import build_report
 from .analysis.fx import FX
 from .analysis.leverage import (
     actual_beta,
+    assignments,
+    covered_calls,
     market_state,
+    milestone_cap,
     rebalance_hint,
     settings,
     target_beta,
@@ -34,6 +37,8 @@ from .storage.db import Database
 log = logging.getLogger(__name__)
 
 REGIME_KEY = "lev_rule_regime"
+ASSIGN_KEY = "lev_rule_assign_seen"  # create_time of the newest deal already checked
+ASSIGN_LOOKBACK_DAYS = 4  # first run only: how far back to look for assignments
 WORSE_DRIFT = 0.25  # re-mail the same week only when the gap grows this much
 WORSE_FALL = 0.05  # ... or the fall-to-call distance shrinks this much
 
@@ -80,7 +85,8 @@ def evaluate(cfg, db: Database) -> dict | None:
     holdings = (rep.get("portfolio") or {}).get("holdings_detail", [])
     net = (rep.get("equity") or {}).get("total_assets")
     actual = actual_beta(holdings, rep.get("options_monitor"), net, rates, fx, state["vol"])
-    target = target_beta(state["above"], state["vol"], s)
+    target_raw = target_beta(state["above"], state["vol"], s)
+    target, capped = milestone_cap(target_raw, rep.get("milestone"), s)
     hint = (
         rebalance_hint(
             actual["beta"],
@@ -95,6 +101,11 @@ def evaluate(cfg, db: Database) -> dict | None:
         if actual
         else []
     )
+    deals = repo.deals(db)
+    seen = db.get_state(ASSIGN_KEY) or (
+        (date.fromisoformat(state["date"]) - pd.Timedelta(days=ASSIGN_LOOKBACK_DAYS)).isoformat()
+    )
+    fresh = deals[deals["create_time"].astype(str) > seen] if not deals.empty else deals
     return {
         "settings": s,
         "state": state,
@@ -104,6 +115,12 @@ def evaluate(cfg, db: Database) -> dict | None:
         "base": rep.get("base_currency") or fx.base,
         "fall_to_call": (rep.get("margin_model") or {}).get("index_fall_to_call"),
         "hint": hint,
+        "target_raw": target_raw,
+        "capped": capped,
+        "milestone": rep.get("milestone"),
+        "covered_calls": covered_calls(rep.get("options_monitor"), hint),
+        "assigned": assignments(fresh),
+        "assign_upto": str(fresh["create_time"].astype(str).max()) if not fresh.empty else seen,
     }
 
 
@@ -114,6 +131,8 @@ def due_events(ev: dict, db: Database, force_summary: bool = False) -> list[dict
     out = []
     if state["switched"]:
         out.append({"kind": "regime", "key": f"lev_rule_regime_sent:{state['date']}", "value": "1"})
+    if ev.get("assigned"):
+        out.append({"kind": "assigned", "key": ASSIGN_KEY, "value": ev["assign_upto"]})
     fall = ev["fall_to_call"]
     if fall is not None and fall < s["min_fall_to_call"]:
         key = f"lev_rule_fall:{week}"
@@ -145,6 +164,10 @@ def compose(ev: dict, events: list[dict], now: datetime) -> tuple[str, str]:
     if "regime" in kinds:
         verb = "站上" if st["above"] else "跌破"
         subject = f"【ftrade】杠杆规则：{sig} {verb} 200 日均线，目标 {tgt:.2f}x（现在 {act_s}）"
+    elif "assigned" in kinds:
+        n = sum(a["shares"] for a in ev["assigned"])
+        names = "/".join(sorted({_short(a["code"]) for a in ev["assigned"]}))
+        subject = f"【ftrade】杠杆规则：{names} 被行权卖出 {n} 股，{_rebuy_verdict(act, tgt, s)}"
     elif "fall" in kinds:
         subject = f"【ftrade】杠杆规则：离追保 {notify._pct(fall)}，低于底线 {notify._pct(s['min_fall_to_call'])}"
     elif "drift" in kinds:
@@ -163,7 +186,8 @@ def compose(ev: dict, events: list[dict], now: datetime) -> tuple[str, str]:
         f"（连续 {s['confirm_days']} 天超出 ±{s['band'] * 100:.0f}% 才切换）",
         f"{s['vol_days']} 日实际波动率（年化）：{st['vol'] * 100:.1f}%",
         f"规则目标：均线{side} → min({p['cap']:.2f}, {p['vol_target'] * 100:.0f}% ÷ "
-        f"{st['vol'] * 100:.1f}%) = {tgt:.2f}x",
+        f"{st['vol'] * 100:.1f}%) = {ev.get('target_raw', tgt):.2f}x",
+        *_milestone_lines(ev),
         "",
         f"【账户（{base}）】",
         f"净资产：{notify._money(ev['net_assets'], base)}",
@@ -183,6 +207,25 @@ def compose(ev: dict, events: list[dict], now: datetime) -> tuple[str, str]:
     lines.append(
         f"离追保（指数再跌）：{notify._pct(fall)}（底线 {notify._pct(s['min_fall_to_call'])}）"
     )
+    if ev.get("assigned"):
+        lines += ["", "【被行权】"]
+        lines += [
+            f"- {_short(a['option'])}：按 {a['price']:g} 卖出 {_short(a['code'])} {a['shares']} 股"
+            for a in ev["assigned"]
+        ]
+        lines.append(f"规则建议：{_rebuy_verdict(act, tgt, s)}")
+    if ev.get("covered_calls"):
+        lines += ["", "【卖出的看涨期权】"]
+        for c in ev["covered_calls"]:
+            where = "价内" if c["is_itm"] else "价外"
+            head = f"- {_short(c['code'])}（{where}，还剩 {c['days_to_expiry']} 天）覆盖 {c['shares']} 股："
+            if c["excess"] == 0:
+                lines.append(head + "都在规则建议减仓的范围内，被行权等于按计划减仓。")
+            else:
+                lines.append(
+                    head + f"其中 {c['excess']} 股超出规则建议减仓的数量；这部分被行权后杠杆"
+                    "会低于目标，想回到目标就得在更高的价格买回。"
+                )
     lines += ["", "【回到目标大约需要】"]
     if act is None or abs(act - tgt) <= s["drift"]:
         lines.append(f"偏差在 ±{s['drift']:.2f}x 以内，不需要调整。")
@@ -200,6 +243,30 @@ def compose(ev: dict, events: list[dict], now: datetime) -> tuple[str, str]:
         "以上是按规则和配置里的保证金率算出的数字，不是交易建议；下单请在富途 App 里自己操作。",
     ]
     return subject, "\n".join(lines)
+
+
+def _rebuy_verdict(act: float | None, tgt: float, s: dict) -> str:
+    if act is None:
+        return "算不出实际杠杆"
+    if act > tgt + s["drift"]:
+        return f"不建议买回（目标 {tgt:.2f}x，现在 {act:.2f}x）"
+    if act < tgt - s["drift"]:
+        return f"可以买回到目标（目标 {tgt:.2f}x，现在 {act:.2f}x）"
+    return f"在目标附近，不需要买回（目标 {tgt:.2f}x，现在 {act:.2f}x）"
+
+
+def _milestone_lines(ev: dict) -> list[str]:
+    m, cap = ev.get("milestone"), ev["settings"].get("cap_at_milestone")
+    if not m or cap is None:
+        return []
+    if m.get("reached"):
+        return [
+            f"已达净资产里程碑 {m['target']:,.0f} → 杠杆上限 {cap:.2f}x：目标 {ev['target']:.2f}x"
+        ]
+    return [
+        f"净资产里程碑 {m['target']:,.0f}：已完成 {m['progress_pct']:.1f}%"
+        f"（达到后杠杆上限降到 {cap:.2f}x）"
+    ]
 
 
 def _log_line(path: Path, now: datetime, text: str) -> None:
@@ -266,4 +333,5 @@ def run_leverage_check(
             db.set_state(e["key"], e["value"])
         log.info("已发送杠杆提醒：%s", subject)
     db.set_state(REGIME_KEY, "above" if st["above"] else "below")
+    db.set_state(ASSIGN_KEY, ev["assign_upto"])
     return 0

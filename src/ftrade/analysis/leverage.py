@@ -40,6 +40,9 @@ DEFAULTS: dict = {
     "min_fall_to_call": 0.25,
     # Weekly summary after this New York weekday's session (Mon=0 ... Fri=4).
     "summary_weekday": 4,
+    # Once net assets reach analysis.net_asset_milestone, beta is capped here
+    # (the plan: switch TQQQ to QQQ at 50,000 USD). None disables it.
+    "cap_at_milestone": 1.0,
 }
 CONTRACT_SIZE = 100  # US equity options
 TRADING_DAYS = 252
@@ -219,3 +222,77 @@ def rebalance_hint(
                     }
                 )
     return rows
+
+
+def milestone_cap(target: float, milestone: dict | None, s: dict) -> tuple[float, bool]:
+    """`target`, capped once the net-asset milestone is reached."""
+    cap = s.get("cap_at_milestone")
+    if cap is None or not milestone or not milestone.get("reached"):
+        return target, False
+    return min(target, float(cap)), target > float(cap)
+
+
+def covered_calls(options: list[dict], hint: list[dict]) -> list[dict]:
+    """Each short call, with how many of its shares the rule wants sold anyway.
+
+    Assignment on shares the rule would trim is the planned reduction, paid
+    for. Shares beyond that would leave the account under target, and getting
+    back means buying higher -- the pattern that cost more than the premium
+    on TQQQ in 2026.
+    """
+    sells = {h["code"]: h["shares"] for h in hint if h["side"] == "卖出"}
+    rows = []
+    for o in options or []:
+        if o.get("kind") != "CALL" or o.get("direction") != "SHORT":
+            continue
+        shares = int(float(o["qty"]) * CONTRACT_SIZE)
+        reducible = min(shares, int(sells.get(o["underlying"], 0)))
+        rows.append(
+            {
+                "code": o["code"],
+                "underlying": o["underlying"],
+                "shares": shares,
+                "strike": float(o["strike"]),
+                "days_to_expiry": o.get("days_to_expiry"),
+                "is_itm": o.get("is_itm"),
+                "reducible": reducible,
+                "excess": shares - reducible,
+            }
+        )
+    return rows
+
+
+def assignments(deals: pd.DataFrame) -> list[dict]:
+    """Call assignments in `deals`: the contract closed at 0 beside a sale at the strike.
+
+    Futu books an assignment as BUY_BACK of the call at 0.0 and, seconds later,
+    a SELL of contracts x 100 shares of the underlying at the strike.
+    """
+    if deals is None or deals.empty:
+        return []
+    out = []
+    stock_sells = deals[deals["trd_side"] == "SELL"]
+    for _, d in deals.iterrows():
+        opt = parse_option(d["code"])
+        if not opt or opt["kind"] != "CALL" or d["trd_side"] != "BUY_BACK":
+            continue
+        if float(d["price"] or 0) != 0:
+            continue
+        shares = float(d["qty"]) * CONTRACT_SIZE
+        match = stock_sells[
+            (stock_sells["code"] == opt["underlying"])
+            & (stock_sells["qty"].astype(float) == shares)
+            & ((stock_sells["price"].astype(float) - opt["strike"]).abs() < 1e-6)
+        ]
+        if match.empty:
+            continue
+        out.append(
+            {
+                "code": opt["underlying"],
+                "option": d["code"],
+                "shares": int(shares),
+                "price": float(opt["strike"]),
+                "time": str(d["create_time"]),
+            }
+        )
+    return out

@@ -312,3 +312,97 @@ def test_disabled_without_config(tmp_path):
         == 0
     )
     assert out.mails == []
+
+
+# ---------- milestone cap, covered calls, assignments ----------
+
+
+def test_milestone_caps_the_target_only_once_reached():
+    assert leverage.milestone_cap(1.8, {"reached": False}, S) == (1.8, False)
+    assert leverage.milestone_cap(1.8, {"reached": True}, S) == (1.0, True)
+    assert leverage.milestone_cap(0.6, {"reached": True}, S) == (0.6, False)
+    assert leverage.milestone_cap(1.8, {"reached": True}, {**S, "cap_at_milestone": None}) == (
+        1.8,
+        False,
+    )
+
+
+def _short_call(qty=2, strike=54.0, itm=False):
+    return {
+        "code": "US.TQQQ261221C54000",
+        "underlying": "US.TQQQ",
+        "kind": "CALL",
+        "direction": "SHORT",
+        "qty": qty,
+        "strike": strike,
+        "days_to_expiry": 1,
+        "is_itm": itm,
+    }
+
+
+def test_covered_call_shares_split_into_planned_reduction_and_excess():
+    sell = [{"code": "US.TQQQ", "side": "卖出", "shares": 150, "price": 54.0}]
+    (row,) = leverage.covered_calls([_short_call()], sell)
+    assert (row["shares"], row["reducible"], row["excess"]) == (200, 150, 50)
+    (row,) = leverage.covered_calls([_short_call()], [])  # rule wants no reduction
+    assert row["excess"] == 200
+
+
+def _deal(code, side, qty, price, t):
+    return {"code": code, "trd_side": side, "qty": qty, "price": price, "create_time": t}
+
+
+def test_assignment_is_a_zero_buy_back_beside_a_sale_at_the_strike():
+    deals = pd.DataFrame(
+        [
+            _deal("US.TQQQ261218C50000", "BUY_BACK", 2, 0.0, "2026-12-19 02:05:53"),
+            _deal("US.TQQQ", "SELL", 200, 50.0, "2026-12-19 02:05:53"),
+            # A paid buy-back is not an assignment, nor is an ordinary sale.
+            _deal("US.TQQQ261218C49000", "BUY_BACK", 1, 0.35, "2026-12-18 10:00:00"),
+            _deal("US.TQQQ", "SELL", 25, 54.1, "2026-12-18 10:01:00"),
+        ]
+    )
+    assert leverage.assignments(deals) == [
+        {
+            "code": "US.TQQQ",
+            "option": "US.TQQQ261218C50000",
+            "shares": 200,
+            "price": 50.0,
+            "time": "2026-12-19 02:05:53",
+        }
+    ]
+
+
+def test_an_assignment_mails_once_with_the_rebuy_verdict(tmp_path):
+    cfg = _cfg(drift=50)
+    db = _db(tmp_path, cfg, CALM_UP, WED)
+    db.upsert(
+        "deals",
+        [
+            {
+                "deal_id": "a1",
+                "acc_id": 1,
+                "code": "US.TQQQ261211C50000",
+                "trd_side": "BUY_BACK",
+                "qty": 1,
+                "price": 0.0,
+                "create_time": "2026-12-15 02:05:53",
+            },
+            {
+                "deal_id": "a2",
+                "acc_id": 1,
+                "code": "US.TQQQ",
+                "trd_side": "SELL",
+                "qty": 100,
+                "price": 50.0,
+                "create_time": "2026-12-15 02:05:54",
+            },
+        ],
+    )
+    out = Outbox()
+    for _ in range(2):
+        leverage_watch.run_leverage_check(cfg, db, NOW, sender=out, log_path=tmp_path / "l.log")
+    assert len(out.mails) == 1
+    subject, body = out.mails[0]
+    assert "TQQQ 被行权卖出 100 股" in subject and "【被行权】" in body
+    assert db.get_state(leverage_watch.ASSIGN_KEY) >= "2026-12-15 02:05:54"
