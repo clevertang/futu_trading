@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import shutil
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 from rich.console import Console
@@ -21,6 +23,13 @@ from .storage.db import Database
 from .sync import SyncService
 
 console = Console()
+
+
+# `ftrade sync` when some account or step failed; the data that did come
+# through is stored.
+EXIT_PARTIAL = 3
+
+LOOPBACK = ("127.0.0.1", "localhost", "::1")
 
 
 def _db(cfg) -> Database:
@@ -51,13 +60,58 @@ def cmd_init(args, cfg) -> int:
     return 0
 
 
+@contextmanager
+def _sync_lock(cfg):
+    """Exclusive, non-blocking lock beside the DB file; yields False if held.
+
+    Two syncs writing one SQLite file is how this database got corrupted
+    once. The lock is advisory and dies with the process, so a crashed run
+    never leaves it stuck.
+    """
+    path = Path(str(cfg.db_path) + ".sync.lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
 def cmd_sync(args, cfg) -> int:
+    with _sync_lock(cfg) as acquired:
+        if not acquired:
+            console.print("[red]另一个 sync 正在运行（同一个数据库），本次跳过。")
+            return 1
+        return _run_sync(args, cfg)
+
+
+def _run_sync(args, cfg) -> int:
+    if args.source == "mock":
+        with _db(cfg) as db:
+            real = db.scalar("SELECT COUNT(*) FROM accounts WHERE trd_env = 'REAL'")
+        if real:
+            # Nothing downstream filters by account type: mock deals and
+            # snapshots would merge straight into the real report.
+            console.print(
+                f"[red]{cfg.db_path} 里已有真实账户数据，拒绝写入模拟数据。"
+                "请用另一个配置（-c）指向单独的 db_path。"
+            )
+            return 1
     with _db(cfg) as db, build_gateway(cfg, args.source) as gw:
         stats = SyncService(db, gw, cfg).sync_all(
             full=args.full,
             with_klines=not args.no_klines,
             with_cash_flow=args.cash_flow,
         )
+    if stats.get("failed"):
+        # Not 0: a scheduled run must not log a partial pull as a success.
+        console.print("[yellow]同步部分失败：", stats)
+        return EXIT_PARTIAL
     console.print("[green]同步完成：", stats)
     return 0
 
@@ -126,7 +180,7 @@ def cmd_trips(args, cfg) -> int:
     if not trips:
         console.print("[yellow]还没有已平仓的完整交易")
         return 1
-    t = Table(title="已平仓交易（FIFO 配对，最近 50 笔）")
+    t = Table(title=f"已平仓交易（FIFO 配对，最近 {args.limit} 笔）")
     for col in (
         "代码",
         "名称",
@@ -264,7 +318,16 @@ def cmd_serve(args, cfg) -> int:
 
     host = args.host or cfg.web.host
     port = args.port or cfg.web.port
-    app = create_app(cfg)
+    if host not in LOOPBACK and not args.allow_remote:
+        # The panel has no login: anyone who can reach it reads the account.
+        console.print(
+            f"[red]拒绝监听 {host}：面板没有登录保护，任何能访问的人都能看到账户数据。"
+            "确实需要请加 --allow-remote。"
+        )
+        return 1
+    if host not in LOOPBACK:
+        console.print(f"[bold red]警告：面板对 {host} 开放，没有任何访问控制。")
+    app = create_app(cfg, allow_remote=host not in LOOPBACK)
     console.print(f"[green]面板启动：http://{host}:{port}")
     uvicorn.run(app, host=host, port=port, log_level="warning")
     return 0
@@ -321,6 +384,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-c", "--config", help="配置文件路径")
     p.add_argument("-v", "--verbose", action="store_true")
     p.add_argument("--acc-id", type=int, default=None, help="只看某个账户")
+    # Also accepted after the subcommand. SUPPRESS keeps a subcommand that
+    # was not given --acc-id from resetting the top-level value to None.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--acc-id", type=int, default=argparse.SUPPRESS, help="只看某个账户")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("init", help="生成 config.yaml 并初始化数据库").set_defaults(func=cmd_init)
@@ -336,20 +403,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s.set_defaults(func=cmd_sync)
 
-    sub.add_parser("positions", help="查看当前持仓").set_defaults(func=cmd_positions)
+    sub.add_parser("positions", parents=[common], help="查看当前持仓").set_defaults(
+        func=cmd_positions
+    )
 
-    s = sub.add_parser("deals", help="查看成交记录")
+    s = sub.add_parser("deals", parents=[common], help="查看成交记录")
     s.add_argument("--start")
     s.add_argument("--end")
     s.add_argument("--code")
     s.add_argument("--limit", type=int, default=50)
     s.set_defaults(func=cmd_deals)
 
-    s = sub.add_parser("trips", help="查看 FIFO 配对后的完整交易")
+    s = sub.add_parser("trips", parents=[common], help="查看 FIFO 配对后的完整交易")
     s.add_argument("--limit", type=int, default=30)
     s.set_defaults(func=cmd_trips)
 
-    s = sub.add_parser("report", help="输出组合分析报告")
+    s = sub.add_parser("report", parents=[common], help="输出组合分析报告")
     s.add_argument("--json", help="同时导出 JSON")
     s.set_defaults(func=cmd_report)
 
@@ -368,6 +437,9 @@ def build_parser() -> argparse.ArgumentParser:
     s_serve = sub.add_parser("serve", help="启动本地 Web 面板")
     s_serve.add_argument("--host", help="覆盖配置里的监听地址")
     s_serve.add_argument("--port", type=int, help="覆盖配置里的端口")
+    s_serve.add_argument(
+        "--allow-remote", action="store_true", help="允许监听非本机地址（无登录保护，慎用）"
+    )
     s_serve.set_defaults(func=cmd_serve)
     return p
 

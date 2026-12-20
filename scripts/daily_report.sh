@@ -42,23 +42,42 @@ trap 'rm -rf "$LOCK_DIR"' EXIT
 
 # Append-only across years otherwise. One rotation keeps the recent history
 # readable without letting the file grow without bound.
-if [ -f "$LOG_FILE" ] && [ "$(wc -c < "$LOG_FILE")" -gt "$MAX_LOG_BYTES" ]; then
-  mv -f "$LOG_FILE" "$LOG_FILE.1"
-fi
+# launchd's own stdout/stderr file (install_launchd.sh) grows the same way.
+for f in "$LOG_FILE" "$LOG_DIR/launchd.log"; do
+  if [ -f "$f" ] && [ "$(wc -c < "$f")" -gt "$MAX_LOG_BYTES" ]; then
+    mv -f "$f" "$f.1"
+  fi
+done
+
+# OpenD's address from the same config the sync will use, not a literal.
+read -r OPEND_HOST OPEND_PORT < <(
+  "$REPO_DIR/.venv/bin/python" -c \
+    "from ftrade.config import load_config as l; c = l().futu; print(c.host, c.port)" \
+    2>/dev/null || echo "127.0.0.1 11111"
+)
 
 {
   echo "===== $(date '+%Y-%m-%d %H:%M:%S %z') ====="
 
-  if ! /usr/bin/nc -z -G 2 127.0.0.1 11111 2>/dev/null; then
-    echo "OpenD not reachable on 127.0.0.1:11111 -- is Futu_OpenD.app running and logged in?"
+  if ! /usr/bin/nc -z -G 2 "$OPEND_HOST" "$OPEND_PORT" 2>/dev/null; then
+    echo "OpenD not reachable on $OPEND_HOST:$OPEND_PORT -- is Futu_OpenD.app running and logged in?"
     echo "Skipping sync; nothing to report."
     exit 1
   fi
 
-  "$FTRADE" sync --cash-flow || { echo "sync failed, see above"; exit 1; }
-  "$FTRADE" report --json "$JSON_FILE"
+  # 3 = partial: some account or step failed, the rest is stored. Still
+  # report on what came through, but do not let the run read as clean.
+  "$FTRADE" sync --cash-flow
+  sync_rc=$?
+  if [ "$sync_rc" -ne 0 ] && [ "$sync_rc" -ne 3 ]; then
+    echo "sync failed (exit $sync_rc), see above"
+    exit 1
+  fi
+  "$FTRADE" report --json "$JSON_FILE" || exit 1
   # Leverage rule: mails only when the trend state switches, the account
   # drifts from the target, or the week's summary is due. Its own failure
   # must not hide the report above, so it is reported and the run goes on.
   "$FTRADE" leverage-check || echo "leverage-check failed, see above"
+  [ "$sync_rc" -eq 3 ] && { echo "sync was partial, see the failed list above"; exit 3; }
+  exit 0
 } >> "$LOG_FILE" 2>&1

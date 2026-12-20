@@ -65,6 +65,12 @@ def _intraday_report(cfg, gateway, session: str) -> dict:
             with scratch.tx() as conn:
                 for table in ("position_snapshots", "account_snapshots"):
                     conn.execute(f"UPDATE {table} SET snap_date = ?", (session,))
+                # latest_snapshot_date() also reads the per-account sync date,
+                # which is still the local date and would point past the rows.
+                conn.execute(
+                    "UPDATE sync_state SET value = ? WHERE key LIKE 'positions_date:%'",
+                    (session,),
+                )
             return build_report(scratch, cfg, base=_report_base(cfg))
         finally:
             scratch.close()

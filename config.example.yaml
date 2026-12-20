@@ -63,10 +63,6 @@ analysis:
   #   - {type: split,  code: US.QTT,   ratio: 0.1,  date: "2022-06-01"}
   #   - {type: writeoff, code: US.QTT,              date: "2023-01-01"}
 
-web:
-  host: 127.0.0.1
-  port: 8765
-
   # 个人计划里设定的净资产里程碑（如"到 5 万美元后换成 QQQ"）。
   # 纯事实追踪，不会自动执行任何操作，也不建议这个计划是否合理。
   # net_asset_milestone:
@@ -102,3 +98,7 @@ web:
   #   below: {vol_target: 0.20, cap: 1.0}
   #   drift: 0.5
   #   min_fall_to_call: 0.25
+
+web:
+  host: 127.0.0.1
+  port: 8765
