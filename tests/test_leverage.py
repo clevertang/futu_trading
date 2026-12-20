@@ -291,6 +291,15 @@ def test_dry_run_prints_and_writes_no_state(tmp_path):
     )
     assert out.mails == [] and len(printed) == 1
     assert db.get_state("lev_rule_regime") is None
+    line = (tmp_path / "l.log").read_text(encoding="utf-8").strip()
+    assert "演练，会发信 drift" in line and "| 发信" not in line
+
+
+def test_real_run_logs_the_mail_it_sent(tmp_path):
+    cfg = _cfg(drift=0.01)
+    db = _db(tmp_path, cfg, CALM_UP, WED)
+    leverage_watch.run_leverage_check(cfg, db, NOW, sender=Outbox(), log_path=tmp_path / "l.log")
+    assert "| 发信 drift" in (tmp_path / "l.log").read_text(encoding="utf-8")
 
 
 def test_disabled_without_config(tmp_path):
