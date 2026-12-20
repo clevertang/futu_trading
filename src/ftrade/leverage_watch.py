@@ -230,12 +230,14 @@ def run_leverage_check(
 
     events = due_events(ev, db, force_summary=force_summary)
     st, act = ev["state"], ev["actual"]
+    kinds = ",".join(e["kind"] for e in events)
+    # A dry run sends nothing; saying "发信" there read as a mail that never came.
+    mail = (f" | 演练，会发信 {kinds}" if dry_run else f" | 发信 {kinds}") if events else ""
     _log_line(
         log_path,
         now,
         f"{st['date']} {'上方' if st['above'] else '下方'} 偏离 {st['gap'] * 100:+.1f}% "
-        f"波动 {st['vol'] * 100:.1f}% | 目标 {ev['target']:.2f}x 实际 "
-        f"{act['beta']:.2f}x" + (f" | 发信 {','.join(e['kind'] for e in events)}" if events else "")
+        f"波动 {st['vol'] * 100:.1f}% | 目标 {ev['target']:.2f}x 实际 {act['beta']:.2f}x{mail}"
         if act
         else "实际杠杆算不出（缺净资产）",
     )
