@@ -192,7 +192,9 @@ Documented in the README and worth preserving in any analysis work:
   titles and bodies, branch names. Runtime log strings and user-facing README
   prose are currently Chinese — match the surrounding file rather than
   mass-translating as a side effect of another change.
-- **Every fix goes through a pull request.** Do not commit to `main` directly.
+- **Work on a branch, merge locally.** Since 2026-12-20 the owner does not want
+  pull requests: finish on a branch, run the suite twice and the ruff checks,
+  merge into `main` with `--no-ff`, push `main`, delete the branch.
 - Ruff's rule set is pinned in `pyproject.toml` (`E4, E7, E9, F, I, UP, B, SIM`)
   because ruff widens its defaults between releases. The tree is `ruff format`
   clean and CI enforces `ruff format --check` on `src tests scripts`.
