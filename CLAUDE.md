@@ -144,6 +144,13 @@ zero rows across a multi-year pull.
   times), per-symbol buying headroom, and the same after selling long options,
   which carry no loan value. `maintenance_gap` flags rates gone stale.
 
+- `leverage` is the market-state leverage rule (target index beta from QQQ's
+  200-day average and 20-day realized vol, capped once
+  `net_asset_milestone` is reached), plus actual beta (3x ETFs by `beta`,
+  options by delta), call assignments and covered-call coverage.
+  `leverage_watch` mails it daily from `daily_report.sh`; see
+  `analysis.leverage_rule` in `config.example.yaml`.
+
 **`report.build_report()`** assembles all of the above into one dict — this is
 what the CLI, the web panel, and (in Phase 2) the advice engine all consume.
 
