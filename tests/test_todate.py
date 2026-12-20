@@ -168,3 +168,14 @@ def test_a_withdrawal_is_taken_out_too():
     nav = todate.nav_change(snaps, flows, FX({}, "USD"), "2025-09-02", "2025-09-30")
     assert nav["external"] == -11000
     assert nav["pnl"] == 1000
+
+
+def test_a_code_held_in_two_accounts_is_summed_before_comparing_books():
+    deals = _deals(
+        [
+            ("US.X", "BUY", 10, 100.0, "2025-06-01 10:00:00"),
+            ("US.X", "SELL", 5, 120.0, "2026-03-01 10:00:00"),
+        ]
+    )
+    out = _rebuild(deals, [("US.X", 3, 390.0), ("US.X", 2, 260.0)], {"US.X": 110.0})
+    assert out is not None and out["pnl"] == 150.0

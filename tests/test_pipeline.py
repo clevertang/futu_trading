@@ -729,3 +729,21 @@ def test_report_carries_the_alert_trigger_when_configured(tmp_path):
 
     assert alert["triggered"] is False  # the mock account holds plenty of cash
     assert alert["trigger_fall"] > 0.03
+
+
+def test_option_turnover_includes_the_contract_multiplier():
+    from ftrade.analysis.trades import behavior
+
+    deals = pd.DataFrame(
+        [
+            {
+                "code": "US.TQQQ261113C57000",
+                "trd_side": "SELL_SHORT",
+                "qty": 1,
+                "price": 2.5,
+                "create_time": "2026-11-09 10:00:00",
+            }
+        ]
+    )
+    out = behavior(pd.DataFrame(), deals)
+    assert out["turnover_by_month"]["2026-11"] == pytest.approx(250.0)
