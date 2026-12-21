@@ -150,8 +150,11 @@ zero rows across a multi-year pull.
   options by delta), call assignments and covered-call coverage. Long calls on
   `sleeve.underlyings` are a written-off bet: kept out of the rule's net
   assets and beta, and mailed on their own.
-  `leverage_watch` mails it daily from `daily_report.sh`; see
-  `analysis.leverage_rule` in `config.example.yaml`.
+  `leverage_watch` sends the daily close mail from `daily_report.sh`
+  (one per session, due events on top); `market_mail` sends the open mail
+  (tonight's add / reduce from live prices, 09:35-10:30 New York, through a
+  read-only quote snapshot). Both render HTML through `mailview` with PNG
+  charts from `charts`. See `analysis.leverage_rule` in `config.example.yaml`.
 
 **`report.build_report()`** assembles all of the above into one dict — this is
 what the CLI, the web panel, and (in Phase 2) the advice engine all consume.
@@ -169,7 +172,10 @@ migrated once at startup). Report values pass through `_clean()` — NaN must
 become null, or the whole endpoint 500s.
 
 **`scripts/`** — `daily_report.sh` (sync + report, run by launchd via
-`install_launchd.sh`; exit 3 = partial), `share_snapshot.sh` (share-mode PNG
+`install_launchd.sh`; exit 3 = partial), `margin_watch.sh` and
+`market_open.sh` (every 10 minutes under launchd via `install_margin_watch.sh`
+/ `install_market_open.sh`; each exits at once outside its window),
+`share_snapshot.sh` (share-mode PNG
 through headless Chrome), and the Xueqiu helpers `xueqiu_facts.py` /
 `xueqiu_stats.py` used by `.claude/skills/xueqiu-sync`. They are linted and
 covered by the read-only scan like `src/`.
