@@ -37,7 +37,9 @@ DEFAULTS: dict = {
     # Mail when |actual - target| beta exceeds this.
     "drift": 0.5,
     # Mail when the index fall to a margin call is below this.
-    "min_fall_to_call": 0.25,
+    # Optional alert when the index fall to a call drops below this; off by
+    # default, the owner follows the rule alone (2026-12-21).
+    "min_fall_to_call": None,
     # Weekly summary after this New York weekday's session (Mon=0 ... Fri=4).
     "summary_weekday": 4,
     # Once net assets reach analysis.net_asset_milestone, these replace
