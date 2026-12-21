@@ -147,7 +147,9 @@ zero rows across a multi-year pull.
 - `leverage` is the market-state leverage rule (target index beta from QQQ's
   200-day average and 20-day realized vol, with a calmer
   `at_milestone` profile once `net_asset_milestone` is reached), plus actual beta (3x ETFs by `beta`,
-  options by delta), call assignments and covered-call coverage.
+  options by delta), call assignments and covered-call coverage. Long calls on
+  `sleeve.underlyings` are a written-off bet: kept out of the rule's net
+  assets and beta, and mailed on their own.
   `leverage_watch` mails it daily from `daily_report.sh`; see
   `analysis.leverage_rule` in `config.example.yaml`.
 

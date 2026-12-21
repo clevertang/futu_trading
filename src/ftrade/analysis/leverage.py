@@ -48,6 +48,11 @@ DEFAULTS: dict = {
         "above": {"vol_target": 0.30, "cap": 2.0},
         "below": {"vol_target": 0.15, "cap": 0.75},
     },
+    # Long calls on these underlyings are a separate conviction bet, written
+    # off in advance: the rule sizes the rest of the book without them, and
+    # the mail tracks them on their own. Sell or roll `roll_days` before
+    # expiry. None turns it off (they count like any other option).
+    "sleeve": {"underlyings": ["US.QQQ"], "roll_days": 90},
 }
 CONTRACT_SIZE = 100  # US equity options
 TRADING_DAYS = 252
@@ -239,6 +244,60 @@ def milestone_profile(s: dict, milestone: dict | None) -> tuple[dict, bool]:
     if not alt or not milestone or not milestone.get("reached"):
         return s, False
     return {**s, "above": alt["above"], "below": alt["below"]}, True
+
+
+def split_sleeve(options: list[dict], s: dict) -> tuple[list[dict], list[dict]]:
+    """(options the rule counts, long calls set aside as the sleeve)."""
+    unders = set((s.get("sleeve") or {}).get("underlyings") or [])
+    rule, sleeve = [], []
+    for o in options or []:
+        own = o["underlying"] in unders and o["kind"] == "CALL" and o["direction"] == "LONG"
+        (sleeve if own else rule).append(o)
+    return rule, sleeve
+
+
+def sleeve_summary(
+    sleeve: list[dict], rates: dict, fx: FX, index_vol: float, s: dict
+) -> dict | None:
+    """Cost, value, delta and time left of the sleeve's calls (base currency)."""
+    if not sleeve:
+        return None
+    roll = int((s.get("sleeve") or {}).get("roll_days") or 0)
+    rows = []
+    for o in sleeve:
+        cur = currency_for_code(o["underlying"])
+        n = float(o["qty"]) * CONTRACT_SIZE
+        cost = fx.to_base(float(o.get("entry_price") or 0) * n, cur) or 0.0
+        value = fx.to_base(float(o.get("current_price") or 0) * n, cur) or 0.0
+        spot = o.get("underlying_price")
+        b = _beta_of(rates, o["underlying"])
+        years = max(int(o.get("days_to_expiry") or 0), 0) / 365
+        delta = (
+            option_delta("CALL", float(spot), float(o["strike"]), years, b * index_vol)
+            if spot
+            else None
+        )
+        exposure = (fx.to_base(n * delta * float(spot), cur) or 0.0) * b if delta else 0.0
+        rows.append(
+            {
+                "code": o["code"],
+                "qty": float(o["qty"]),
+                "strike": float(o["strike"]),
+                "days_to_expiry": int(o.get("days_to_expiry") or 0),
+                "cost": cost,
+                "value": value,
+                "multiple": value / cost if cost else None,
+                "delta": delta,
+                "exposure": exposure,
+                "roll_due": roll > 0 and int(o.get("days_to_expiry") or 0) <= roll,
+            }
+        )
+    return {
+        "rows": rows,
+        "cost": sum(r["cost"] for r in rows),
+        "value": sum(r["value"] for r in rows),
+        "exposure": sum(r["exposure"] for r in rows),
+    }
 
 
 def covered_calls(options: list[dict], hint: list[dict]) -> list[dict]:

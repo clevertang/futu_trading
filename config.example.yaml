@@ -102,6 +102,12 @@ analysis:
   #   at_milestone:
   #     above: {vol_target: 0.30, cap: 2.0}
   #     below: {vol_target: 0.15, cap: 0.75}
+  #   # 买入的这些标的的看涨期权算作单独的一部分（当作本金已经亏掉）：规则按其余
+  #   # 净资产计算杠杆，邮件单独列出；净资产到里程碑或离到期不到 roll_days 天时
+  #   # 提醒卖出或展期。null 关闭（看涨期权按 Delta 计入杠杆）
+  #   sleeve:
+  #     underlyings: [US.QQQ]
+  #     roll_days: 90
 
 web:
   host: 127.0.0.1

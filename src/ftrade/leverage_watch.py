@@ -29,6 +29,8 @@ from .analysis.leverage import (
     milestone_profile,
     rebalance_hint,
     settings,
+    sleeve_summary,
+    split_sleeve,
     target_beta,
 )
 from .storage import repo
@@ -84,14 +86,18 @@ def evaluate(cfg, db: Database) -> dict | None:
     rates = cfg.analysis.margin_rates or {}
     holdings = (rep.get("portfolio") or {}).get("holdings_detail", [])
     net = (rep.get("equity") or {}).get("total_assets")
-    actual = actual_beta(holdings, rep.get("options_monitor"), net, rates, fx, state["vol"])
+    rule_opts, sleeve_opts = split_sleeve(rep.get("options_monitor"), s)
+    sleeve = sleeve_summary(sleeve_opts, rates, fx, state["vol"], s)
+    # The sleeve is written off in advance: the rule sizes the rest without it.
+    net_rule = net - sleeve["value"] if net is not None and sleeve else net
+    actual = actual_beta(holdings, rule_opts, net_rule, rates, fx, state["vol"])
     s, at_milestone = milestone_profile(s, rep.get("milestone"))
     target = target_beta(state["above"], state["vol"], s)
     hint = (
         rebalance_hint(
             actual["beta"],
             target,
-            net,
+            net_rule,
             holdings,
             rates,
             fx,
@@ -112,12 +118,17 @@ def evaluate(cfg, db: Database) -> dict | None:
         "target": target,
         "actual": actual,
         "net_assets": net,
+        "net_rule": net_rule,
+        "sleeve": sleeve,
+        "total_beta": (actual["exposure"] + sleeve["exposure"]) / net
+        if actual and sleeve and net
+        else None,
         "base": rep.get("base_currency") or fx.base,
         "fall_to_call": (rep.get("margin_model") or {}).get("index_fall_to_call"),
         "hint": hint,
         "at_milestone": at_milestone,
         "milestone": rep.get("milestone"),
-        "covered_calls": covered_calls(rep.get("options_monitor"), hint),
+        "covered_calls": covered_calls(rule_opts, hint),
         "assigned": assignments(fresh),
         "assign_upto": str(fresh["create_time"].astype(str).max()) if not fresh.empty else seen,
     }
@@ -132,6 +143,15 @@ def due_events(ev: dict, db: Database, force_summary: bool = False) -> list[dict
         out.append({"kind": "regime", "key": f"lev_rule_regime_sent:{state['date']}", "value": "1"})
     if ev.get("assigned"):
         out.append({"kind": "assigned", "key": ASSIGN_KEY, "value": ev["assign_upto"]})
+    sleeve = ev.get("sleeve")
+    if sleeve and (ev.get("milestone") or {}).get("reached"):
+        key = f"lev_rule_sleeve_goal:{week}"
+        if db.get_state(key) is None:
+            out.append({"kind": "sleeve_goal", "key": key, "value": state["date"]})
+    for r in (sleeve or {}).get("rows", []):
+        key = f"lev_rule_sleeve_roll:{r['code']}"
+        if r["roll_due"] and db.get_state(key) is None:
+            out.append({"kind": "sleeve_roll", "key": key, "value": state["date"]})
     fall = ev["fall_to_call"]
     if fall is not None and fall < s["min_fall_to_call"]:
         key = f"lev_rule_fall:{week}"
@@ -167,8 +187,17 @@ def compose(ev: dict, events: list[dict], now: datetime) -> tuple[str, str]:
         n = sum(a["shares"] for a in ev["assigned"])
         names = "/".join(sorted({_short(a["code"]) for a in ev["assigned"]}))
         subject = f"【ftrade】杠杆规则：{names} 被行权卖出 {n} 股，{_rebuy_verdict(act, tgt, s)}"
+    elif "sleeve_goal" in kinds:
+        subject = (
+            f"【ftrade】杠杆规则：净资产已到里程碑，看涨期权现值 "
+            f"{notify._money(ev['sleeve']['value'], base)}，可以考虑卖出锁定"
+        )
     elif "fall" in kinds:
         subject = f"【ftrade】杠杆规则：离追保 {notify._pct(fall)}，低于底线 {notify._pct(s['min_fall_to_call'])}"
+    elif "sleeve_roll" in kinds:
+        names = "/".join(_short(r["code"]) for r in ev["sleeve"]["rows"] if r["roll_due"])
+        roll = s["sleeve"]["roll_days"]
+        subject = f"【ftrade】杠杆规则：看涨期权 {names} 离到期不到 {roll} 天，考虑卖出或展期"
     elif "drift" in kinds:
         word = "偏高" if act > tgt else "偏低"
         subject = f"【ftrade】杠杆规则：实际 {act_s}，目标 {tgt:.2f}x，{word} {abs(act - tgt):.2f}x"
@@ -190,6 +219,7 @@ def compose(ev: dict, events: list[dict], now: datetime) -> tuple[str, str]:
         "",
         f"【账户（{base}）】",
         f"净资产：{notify._money(ev['net_assets'], base)}",
+        *_sleeve_net_lines(ev, base),
         f"实际指数杠杆：{act_s}",
     ]
     parts = (ev["actual"] or {}).get("parts", [])
@@ -206,6 +236,7 @@ def compose(ev: dict, events: list[dict], now: datetime) -> tuple[str, str]:
     lines.append(
         f"离追保（指数再跌）：{notify._pct(fall)}（底线 {notify._pct(s['min_fall_to_call'])}）"
     )
+    lines += _sleeve_lines(ev, base)
     if ev.get("assigned"):
         lines += ["", "【被行权】"]
         lines += [
@@ -242,6 +273,40 @@ def compose(ev: dict, events: list[dict], now: datetime) -> tuple[str, str]:
         "以上是按规则和配置里的保证金率算出的数字，不是交易建议；下单请在富途 App 里自己操作。",
     ]
     return subject, "\n".join(lines)
+
+
+def _sleeve_net_lines(ev: dict, base: str) -> list[str]:
+    if not ev.get("sleeve"):
+        return []
+    return [
+        f"其中看涨期权 {notify._money(ev['sleeve']['value'], base)}（单独一部分）；"
+        f"规则按其余 {notify._money(ev['net_rule'], base)} 计算杠杆"
+    ]
+
+
+def _sleeve_lines(ev: dict, base: str) -> list[str]:
+    sl = ev.get("sleeve")
+    if not sl:
+        return []
+    roll = ev["settings"]["sleeve"]["roll_days"]
+    out = ["", "【看涨期权（单独一部分，不计入规则）】"]
+    for r in sl["rows"]:
+        mult = f"（{r['multiple']:.2f} 倍）" if r["multiple"] is not None else ""
+        delta = f"，Delta {r['delta']:.2f}" if r["delta"] is not None else ""
+        out.append(
+            f"- {_short(r['code'])} × {r['qty']:g}：成本 {notify._money(r['cost'], base)}，"
+            f"现值 {notify._money(r['value'], base)}{mult}{delta}，还剩 {r['days_to_expiry']} 天"
+        )
+    out.append(
+        f"合计：成本 {notify._money(sl['cost'], base)}，现值 {notify._money(sl['value'], base)}"
+    )
+    if ev.get("total_beta") is not None:
+        out.append(f"含看涨期权的总指数杠杆：{ev['total_beta']:.2f}x（上面的离追保已含全部持仓）")
+    out.append(
+        f"卖出时机：净资产到里程碑，或离到期不到 {roll} 天，两者先到为准。"
+        "中途赚到几倍就卖，回测里会错过大涨的那几年。"
+    )
+    return out
 
 
 def _rebuy_verdict(act: float | None, tgt: float, s: dict) -> str:
