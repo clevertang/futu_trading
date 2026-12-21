@@ -103,20 +103,6 @@ jobs:
       - name: Test with coverage
         run: pytest --cov=ftrade --cov-report=term-missing --cov-report=xml
 
-      - name: Re-run under varied PYTHONHASHSEED
-        # Hash salting is not version-specific, so one interpreter is enough.
-        if: matrix.python-version == '3.12'
-        # CPython salts str hashing per process. A single green run does not
-        # prove the suite is stable -- test_end_to_end failed on ~60% of seeds
-        # before the mock gateway was given a deterministic seed. Cheap
-        # insurance against reintroducing that class of flake.
-        run: |
-          for seed in 1 2 3 4 5; do
-            echo "::group::PYTHONHASHSEED=$seed"
-            PYTHONHASHSEED=$seed pytest || exit 1
-            echo "::endgroup::"
-          done
-
       - name: Upload coverage
         if: matrix.python-version == '3.12'
         uses: actions/upload-artifact@v7
@@ -124,6 +110,35 @@ jobs:
           name: coverage-xml
           path: coverage.xml
           retention-days: 14
+
+  hash-seed:
+    # CPython salts str hashing per process. A single green run does not
+    # prove the suite is stable -- test_end_to_end failed on ~60% of seeds
+    # before the mock gateway was given a deterministic seed. Cheap
+    # insurance against reintroducing that class of flake. Salting does not
+    # vary by interpreter, so one Python; one job per seed so the five runs
+    # overlap instead of adding ~40 s to a test job.
+    name: Test (PYTHONHASHSEED=${{ matrix.seed }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - run: pip install -e ".[dev]"
+
+      - run: pytest
+        env:
+          PYTHONHASHSEED: ${{ matrix.seed }}
 
   build:
     name: Build distribution
