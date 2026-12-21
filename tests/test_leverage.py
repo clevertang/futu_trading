@@ -425,3 +425,93 @@ def test_an_assignment_mails_once_with_the_rebuy_verdict(tmp_path):
     subject, body = out.mails[0]
     assert "TQQQ 被行权卖出 100 股" in subject and "【被行权】" in body
     assert db.get_state(leverage_watch.ASSIGN_KEY) >= "2026-12-15 02:05:54"
+
+
+# ---------- the call sleeve: a written-off bet kept out of the rule ----------
+
+
+def _long_call(code="US.QQQ271217C800000", dte=361, entry=29.44, current=31.0):
+    return {
+        "code": code,
+        "underlying": "US.QQQ",
+        "kind": "CALL",
+        "direction": "LONG",
+        "qty": 1,
+        "strike": 800.0,
+        "days_to_expiry": dte,
+        "underlying_price": 680.0,
+        "entry_price": entry,
+        "current_price": current,
+    }
+
+
+def test_sleeve_takes_long_qqq_calls_and_leaves_short_calls_to_the_rule():
+    short = {**_short_call(), "underlying": "US.TQQQ"}
+    put = {**_long_call(), "kind": "PUT"}
+    rule, sleeve = leverage.split_sleeve([_long_call(), short, put], S)
+    assert [o["code"] for o in sleeve] == ["US.QQQ271217C800000"]
+    assert short in rule and put in rule
+    off = leverage.settings({"sleeve": None})
+    assert leverage.split_sleeve([_long_call()], off) == ([_long_call()], [])
+
+
+def test_sleeve_summary_values_cost_delta_and_roll_window():
+    sl = leverage.sleeve_summary([_long_call()], RATES, FX_USD, 0.22, S)
+    (row,) = sl["rows"]
+    assert row["cost"] == pytest.approx(2944.0) and row["value"] == pytest.approx(3100.0)
+    assert row["multiple"] == pytest.approx(3100 / 2944)
+    assert 0.2 < row["delta"] < 0.45 and not row["roll_due"]
+    assert sl["exposure"] == pytest.approx(100 * row["delta"] * 680.0)
+    late = leverage.sleeve_summary([_long_call(dte=80)], RATES, FX_USD, 0.22, S)
+    assert late["rows"][0]["roll_due"]
+    assert leverage.sleeve_summary([], RATES, FX_USD, 0.22, S) is None
+
+
+def _sleeve_ev(dte=361, reached=False):
+    sl = leverage.sleeve_summary([_long_call(dte=dte)], RATES, FX_USD, 0.22, S)
+    actual = leverage.actual_beta(_holdings(), [], 26400.0 - sl["value"], RATES, FX_USD, 0.22)
+    return {
+        "settings": S,
+        "state": {
+            "date": "2026-12-16",
+            "close": 680.0,
+            "ma": 690.0,
+            "gap": -0.0145,
+            "vol": 0.22,
+            "above": False,
+            "switched": False,
+        },
+        "target": actual["beta"],
+        "actual": actual,
+        "net_assets": 26400.0,
+        "net_rule": 26400.0 - sl["value"],
+        "sleeve": sl,
+        "total_beta": (actual["exposure"] + sl["exposure"]) / 26400.0,
+        "base": "USD",
+        "fall_to_call": 0.6,
+        "hint": [],
+        "milestone": {"target": 50000, "progress_pct": 52.8, "reached": reached},
+    }
+
+
+def test_sleeve_mails_once_at_the_roll_window_and_weekly_at_the_milestone(tmp_path):
+    db = Database(tmp_path / "s.db")
+    assert leverage_watch.due_events(_sleeve_ev(), db) == []
+    (roll,) = leverage_watch.due_events(_sleeve_ev(dte=85), db)
+    assert roll["kind"] == "sleeve_roll"
+    db.set_state(roll["key"], roll["value"])
+    assert leverage_watch.due_events(_sleeve_ev(dte=60), db) == []  # once per contract
+    (goal,) = leverage_watch.due_events(_sleeve_ev(reached=True), db)
+    assert goal["kind"] == "sleeve_goal"
+    subject, _ = leverage_watch.compose(_sleeve_ev(reached=True), [goal], NOW)
+    assert "可以考虑卖出锁定" in subject
+
+
+def test_mail_shows_the_sleeve_apart_from_the_rule():
+    ev = _sleeve_ev()
+    _, body = leverage_watch.compose(ev, [], NOW)
+    assert "其中看涨期权 3,100 USD（单独一部分）；规则按其余 23,300 USD 计算杠杆" in body
+    assert "【看涨期权（单独一部分，不计入规则）】" in body
+    assert "QQQ271217C800000 × 1：成本 2,944 USD，现值 3,100 USD（1.05 倍）" in body
+    assert f"含看涨期权的总指数杠杆：{ev['total_beta']:.2f}x" in body
+    assert "离到期不到 90 天" in body
