@@ -257,6 +257,14 @@ class FutuGateway:
         )
         return df if df is not None else pd.DataFrame()
 
+    def get_snapshot(self, codes: list[str]) -> pd.DataFrame:
+        ctx = self._quote()
+        _ret, data = self._request(
+            self._th_kline, "获取行情快照", lambda: ctx.get_market_snapshot(list(codes))
+        )
+        out = data.rename(columns={"prev_close_price": "prev_close"})
+        return out[["code", "last_price", "prev_close", "update_time"]].reset_index(drop=True)
+
     def get_klines(self, code: str, start: str, end: str, adjusted: bool = True) -> pd.DataFrame:
         futu = _futu()
         autype = futu.AuType.QFQ if adjusted else futu.AuType.NONE
