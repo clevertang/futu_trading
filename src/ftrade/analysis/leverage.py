@@ -108,6 +108,36 @@ def market_state(closes: pd.Series, prev_above: bool | None, s: dict) -> dict | 
     }
 
 
+def switch_preview(closes: pd.Series, above: bool, s: dict) -> dict:
+    """Where today's close would have to be to count toward a regime switch.
+
+    `closes` ends with today's provisional close. `price` puts today exactly
+    on the far band of its own moving average (today's close is part of that
+    average); `days_left` counts today among the closes still needed.
+    """
+    closes = closes.dropna().astype(float)
+    n, band = s["ma_days"], s["band"]
+    edge = 1 - band if above else 1 + band
+    prior = closes.iloc[-n:-1].sum()  # the other n-1 closes in today's average
+    price = edge * prior / (n - edge)
+    gaps = (closes / closes.rolling(n).mean() - 1).iloc[:-1].dropna()
+    past = gaps < -band if above else gaps > band
+    streak = 0
+    for hit in reversed(past.tolist()):
+        if not hit:
+            break
+        streak += 1
+    returns = closes.pct_change().dropna().tail(s["vol_days"])
+    vol = float(returns.std() * math.sqrt(TRADING_DAYS))
+    return {
+        "side": "below" if above else "above",
+        "price": float(price),
+        "days_left": max(1, s["confirm_days"] - streak),
+        "target_after": target_beta(not above, vol, s),
+        "vol": vol,
+    }
+
+
 def target_beta(above: bool, vol: float, s: dict) -> float:
     p = s["above"] if above else s["below"]
     if vol <= 0:

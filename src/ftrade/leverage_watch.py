@@ -76,13 +76,32 @@ def evaluate(cfg, db: Database) -> dict | None:
     closes = pd.Series(kl["close"].to_numpy(), index=kl["time_key"].astype(str).str[:10])
     prev_raw = db.get_state(REGIME_KEY)
     prev = None if prev_raw is None else prev_raw == "above"
-    state = market_state(closes, prev, s)
+    if market_state(closes, prev, s) is None:
+        return {"settings": s, "error": f"{s['signal']} 日线不足 {s['ma_days']} 天"}
+    rep = build_report(db, cfg, base=_report_base(cfg))
+    return evaluate_from(cfg, closes, prev, rep, repo.deals(db), db.get_state(ASSIGN_KEY))
+
+
+def evaluate_from(
+    cfg,
+    closes: pd.Series,
+    prev_above: bool | None,
+    rep: dict,
+    deals: pd.DataFrame,
+    assign_seen: str | None,
+) -> dict | None:
+    """The rule's numbers from given inputs: daily closes (oldest first, the
+    last one may be a live price), the previous regime, a built report and
+    the deals. The open mail feeds it live data; `evaluate` the main DB."""
+    s = settings(getattr(cfg.analysis, "leverage_rule", None))
+    if s is None:
+        return None
+    state = market_state(closes, prev_above, s)
     if state is None:
         return {"settings": s, "error": f"{s['signal']} 日线不足 {s['ma_days']} 天"}
 
     base = _report_base(cfg)
     fx = _fx(cfg, base)
-    rep = build_report(db, cfg, base=base)
     rates = cfg.analysis.margin_rates or {}
     holdings = (rep.get("portfolio") or {}).get("holdings_detail", [])
     net = (rep.get("equity") or {}).get("total_assets")
@@ -107,8 +126,7 @@ def evaluate(cfg, db: Database) -> dict | None:
         if actual
         else []
     )
-    deals = repo.deals(db)
-    seen = db.get_state(ASSIGN_KEY) or (
+    seen = assign_seen or (
         (date.fromisoformat(state["date"]) - pd.Timedelta(days=ASSIGN_LOOKBACK_DAYS)).isoformat()
     )
     fresh = deals[deals["create_time"].astype(str) > seen] if not deals.empty else deals

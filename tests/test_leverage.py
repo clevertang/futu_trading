@@ -529,3 +529,52 @@ def test_fall_to_call_alerts_only_when_a_floor_is_configured(tmp_path):
     subject, body = leverage_watch.compose(ev, [fall], NOW)
     assert "低于底线 25.0%" in subject
     assert "离追保（指数再跌）：14.0%（底线 25.0%）" in body
+
+
+# ---------- evaluate from inputs, and the switch preview ----------
+
+
+def test_evaluate_from_matches_evaluate_on_the_mock_db(tmp_path):
+    from ftrade.analysis import build_report
+    from ftrade.storage import repo
+
+    cfg = _cfg()
+    db = _db(tmp_path, cfg, CALM_UP, WED)
+    kl = repo.klines(db, "US.QQQ")
+    closes = pd.Series(kl["close"].to_numpy(), index=kl["time_key"].astype(str).str[:10])
+    rep = build_report(db, cfg, base="USD")
+    got = leverage_watch.evaluate_from(cfg, closes, None, rep, repo.deals(db), None)
+    want = leverage_watch.evaluate(cfg, db)
+    assert got.keys() == want.keys()
+    for k in want:
+        assert got[k] == want[k], k
+
+
+def _flat_closes(n=200, px=100.0, yesterday=None, today=100.0):
+    vals = [px] * (n - 1)
+    if yesterday is not None:
+        vals[-1] = yesterday
+    vals.append(today)
+    return pd.Series(vals, index=[f"d{i:03d}" for i in range(n)])
+
+
+def test_switch_preview_price_puts_today_exactly_on_the_band():
+    p = leverage.switch_preview(_flat_closes(), False, S)
+    assert p["side"] == "above"
+    assert p["price"] == pytest.approx(1.01 * 199 * 100 / (200 - 1.01))
+    assert p["days_left"] == 2
+    assert p["target_after"] == pytest.approx(leverage.target_beta(True, p["vol"], S))
+    # The price really is the band edge: today at that close sits at +1.00%.
+    c = _flat_closes(today=p["price"])
+    assert c.iloc[-1] / c.mean() - 1 == pytest.approx(0.01)
+
+
+def test_switch_preview_counts_yesterday_already_past_the_band():
+    p = leverage.switch_preview(_flat_closes(n=260, yesterday=103.0), False, S)
+    assert p["days_left"] == 1
+
+
+def test_switch_preview_from_above_looks_at_the_lower_band():
+    p = leverage.switch_preview(_flat_closes(), True, S)
+    assert p["side"] == "below"
+    assert p["price"] == pytest.approx(0.99 * 199 * 100 / (200 - 0.99))
