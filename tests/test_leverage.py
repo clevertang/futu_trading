@@ -622,3 +622,38 @@ def test_switch_preview_from_above_looks_at_the_lower_band():
     p = leverage.switch_preview(_flat_closes(), True, S)
     assert p["side"] == "below"
     assert p["price"] == pytest.approx(0.99 * 199 * 100 / (200 - 0.99))
+
+
+def test_assignment_seen_after_the_close_mail_waits_for_the_next_one(tmp_path):
+    cfg = _cfg(drift=50)
+    db = _db(tmp_path, cfg, CALM_UP, WED)
+    out = Outbox()
+    leverage_watch.run_leverage_check(cfg, db, NOW, sender=out, log_path=tmp_path / "l.log")
+    db.upsert(
+        "deals",
+        [
+            {
+                "deal_id": "a1",
+                "acc_id": 1,
+                "code": "US.TQQQ261211C50000",
+                "trd_side": "BUY_BACK",
+                "qty": 1,
+                "price": 0.0,
+                "create_time": "2026-12-16 23:05:53",
+            },
+            {
+                "deal_id": "a2",
+                "acc_id": 1,
+                "code": "US.TQQQ",
+                "trd_side": "SELL",
+                "qty": 100,
+                "price": 50.0,
+                "create_time": "2026-12-16 23:05:54",
+            },
+        ],
+    )
+    # Same signal date (the Monday 08:30 run): no mail, and the assignment
+    # must still be there for the next session's mail.
+    leverage_watch.run_leverage_check(cfg, db, NOW, sender=out, log_path=tmp_path / "l.log")
+    assert len(out.mails) == 1
+    assert leverage_watch.evaluate(cfg, db)["assigned"]

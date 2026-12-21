@@ -40,9 +40,13 @@ def _e(x) -> str:
 
 
 def verdict(ev: dict) -> tuple[str, str]:
-    """("减仓" | "加仓" | "不动", accent colour)."""
+    """("减仓" | "加仓" | "不动" | "算不出", accent colour).
+
+    "算不出" (net assets unknown) must never read as "nothing to do"."""
     act = ev["actual"]["beta"] if ev.get("actual") else None
-    if act is None or abs(act - ev["target"]) <= ev["settings"]["drift"]:
+    if act is None:
+        return "算不出", HOLD
+    if abs(act - ev["target"]) <= ev["settings"]["drift"]:
         return "不动", HOLD
     return ("减仓", REDUCE) if act > ev["target"] else ("加仓", ADD)
 
@@ -263,12 +267,14 @@ def render_open(
 ) -> tuple[str, str, str]:
     word, accent = verdict(ev)
     act_s, tgt_s = _beta_pair(ev)
-    h = ev["hint"][0] if ev["hint"] and word != "不动" else None
+    h = ev["hint"][0] if ev["hint"] and word in ("减仓", "加仓") else None
     what = f" {_short(h['code'])} 约 {h['shares']} 股" if h else ""
     subject = f"【ftrade·开盘】{word}{what}｜目标 {tgt_s} / 实际 {act_s}"
 
     if h:
         detail = f"{h['side']} {_short(h['code'])} 约 {h['shares']} 股 · 现价 {h['price']:.2f}"
+    elif word == "算不出":
+        detail = "缺净资产，实际杠杆算不出；请在富途 App 里自己核对"
     elif word == "不动":
         detail = f"偏差在 ±{ev['settings']['drift']:.2f}x 以内"
     else:
@@ -339,7 +345,9 @@ def render_close(
     inner = (
         _header("收盘", f"行情 {st['date']} · 发送 {now:%m-%d %H:%M}")
         + banners
-        + _banner(notify._money(net, ev["base"]), sub, TILE if word == "不动" else accent)
+        + _banner(
+            notify._money(net, ev["base"]), sub, TILE if word in ("不动", "算不出") else accent
+        )
         + _gauge(ev, accent)
         + _signal_tiles(ev, st["close"], None)
         + _section("各持仓的指数杠杆", _parts_lines(ev))

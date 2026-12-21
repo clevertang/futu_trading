@@ -136,3 +136,11 @@ def test_dynamic_text_is_escaped():
     ev = _ev(hint=[{"code": "US.<b>", "side": "卖出", "shares": 1, "price": 1.0}])
     _, html, _ = mailview.render_open(ev, PREVIEW, QUOTE, [], NOW)
     assert "<b>" not in html
+
+
+def test_unknown_net_assets_is_not_read_as_hold():
+    ev = _ev(actual=None, hint=[], net=None)
+    subject, html, _ = mailview.render_open(ev, PREVIEW, QUOTE, [], NOW)
+    assert subject == "【ftrade·开盘】算不出｜目标 0.56x / 实际 —"
+    assert "不动" not in subject and "不动" not in html
+    assert "今晚：算不出" in html

@@ -15,7 +15,9 @@ Nothing here can trade.
 from __future__ import annotations
 
 import base64
+import contextlib
 import logging
+import signal
 from datetime import datetime, time
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -36,6 +38,25 @@ REPORT_FAILURE_FROM = time(10, 0)
 SENT_KEY = "market_mail_open:"
 HOLIDAY_KEY = "market_mail_open_holiday:"
 FAILED_KEY = "market_mail_open_failed:"
+# Below market_open.sh's 300 s hard kill, so a hung futu connect raises here
+# and the failure notice still goes out.
+OPEN_TIMEOUT = 240
+
+
+@contextlib.contextmanager
+def time_limit(seconds: int):
+    """Raise TimeoutError in this (main) thread after `seconds`."""
+
+    def _raise(signum, frame):
+        raise TimeoutError(f"超过 {seconds} 秒")
+
+    old = signal.signal(signal.SIGALRM, _raise)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
 
 
 def in_open_window(now: datetime) -> bool:

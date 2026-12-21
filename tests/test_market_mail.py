@@ -209,3 +209,40 @@ def test_dry_run_previews_a_stale_quote_instead_of_skipping(tmp_path):
     )
     assert html.exists() and seen and "2026-12-18" in seen[0]
     assert db.get_state("market_mail_open_holiday:2026-12-21") is None
+
+
+def test_a_hung_query_times_out_into_the_failure_notice(monkeypatch, tmp_path):
+    import time as _time
+
+    from ftrade import cli
+
+    class Hung:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def get_snapshot(self, codes):
+            _time.sleep(5)
+
+    reasons = []
+    monkeypatch.setattr(cli, "build_gateway", lambda cfg, source: Hung())
+    monkeypatch.setattr(market_mail, "in_open_window", lambda now: True)
+    monkeypatch.setattr(market_mail, "OPEN_TIMEOUT", 1)
+    monkeypatch.setattr(
+        market_mail,
+        "report_open_failure",
+        lambda cfg, db, now, reason, **kw: reasons.append(reason),
+    )
+    cfg_path = tmp_path / "c.yaml"
+    cfg_path.write_text(
+        f"storage:\n  db_path: {tmp_path / 'm.db'}\n"
+        "analysis:\n  leverage_rule: {signal: US.QQQ}\n",
+        encoding="utf-8",
+    )
+    start = _time.monotonic()
+    assert cli.main(["-c", str(cfg_path), "market-mail", "--session", "open"]) == 1
+    assert _time.monotonic() - start < 4
+    assert reasons == ["查询出错：TimeoutError"]
+    assert (tmp_path / "m.db").exists()  # the scratch DB, never the real one

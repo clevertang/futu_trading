@@ -374,7 +374,10 @@ def cmd_market_mail(args, cfg) -> int:
         if args.opend_down:
             return market_mail.report_open_failure(cfg, db, now, "OpenD 未连接", log_path=log_path)
         try:
-            with build_gateway(cfg, args.source) as gw:
+            with (
+                market_mail.time_limit(market_mail.OPEN_TIMEOUT),
+                build_gateway(cfg, args.source) as gw,
+            ):
                 return market_mail.run_open(
                     cfg,
                     db,

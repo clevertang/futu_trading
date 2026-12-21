@@ -496,7 +496,9 @@ def run_leverage_check(
         for e in events:
             db.set_state(e["key"], e["value"])
         db.set_state(close_key, now.isoformat(timespec="minutes"))
+        # Only with a sent mail: a regime switch or an assignment seen on a
+        # run that sends nothing must still reach the next session's mail.
+        db.set_state(REGIME_KEY, "above" if st["above"] else "below")
+        db.set_state(ASSIGN_KEY, ev["assign_upto"])
         log.info("已发送杠杆提醒：%s", subject)
-    db.set_state(REGIME_KEY, "above" if st["above"] else "below")
-    db.set_state(ASSIGN_KEY, ev["assign_upto"])
     return 0
