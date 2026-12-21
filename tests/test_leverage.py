@@ -515,3 +515,17 @@ def test_mail_shows_the_sleeve_apart_from_the_rule():
     assert "QQQ271217C800000 × 1：成本 2,944 USD，现值 3,100 USD（1.05 倍）" in body
     assert f"含看涨期权的总指数杠杆：{ev['total_beta']:.2f}x" in body
     assert "离到期不到 90 天" in body
+
+
+def test_fall_to_call_alerts_only_when_a_floor_is_configured(tmp_path):
+    db = Database(tmp_path / "f.db")
+    ev = {**_sleeve_ev(), "fall_to_call": 0.14}
+    assert leverage_watch.due_events(ev, db) == []  # off by default: the rule alone
+    _, body = leverage_watch.compose(ev, [], NOW)
+    assert "离追保（指数再跌）：14.0%\n" in body
+    ev["settings"] = {**S, "min_fall_to_call": 0.25}
+    (fall,) = leverage_watch.due_events(ev, db)
+    assert fall["kind"] == "fall"
+    subject, body = leverage_watch.compose(ev, [fall], NOW)
+    assert "低于底线 25.0%" in subject
+    assert "离追保（指数再跌）：14.0%（底线 25.0%）" in body

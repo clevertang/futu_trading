@@ -90,14 +90,14 @@ analysis:
   # 杠杆规则提醒（ftrade leverage-check，每天同步后运行；发信设置沿用上面的
   # margin_alert）：QQQ 在 200 日均线上方时目标指数杠杆 = min(2.25, 35% ÷ 20 日
   # 波动率)，下方时 = min(1.0, 20% ÷ 波动率)。均线状态切换、实际杠杆偏离目标超过
-  # drift、离追保小于 min_fall_to_call 时发信，每周五收盘后附周报。配置任意一个键
-  # 即启用，没写的键用默认值：
+  # drift 时发信（设了 min_fall_to_call 时，离追保低于它也发信），每周五收盘后
+  # 附周报。配置任意一个键即启用，没写的键用默认值：
   # leverage_rule:
   #   signal: US.QQQ
   #   above: {vol_target: 0.35, cap: 2.25}
   #   below: {vol_target: 0.20, cap: 1.0}
   #   drift: 0.5
-  #   min_fall_to_call: 0.25
+  #   min_fall_to_call: null    # 例如 0.25；默认不按离追保发信
   #   # 净资产达到上面 net_asset_milestone 后换用的稳健档（替换 above/below）；null 关闭
   #   at_milestone:
   #     above: {vol_target: 0.30, cap: 2.0}

@@ -2,10 +2,10 @@
 
 Runs after the daily sync (scripts/daily_report.sh), on the main database:
 the signal's daily closes and the day's position snapshot are both there.
-Mails on three events -- the trend state switching, actual beta more than
-``drift`` away from the target, and the index fall to a call below
-``min_fall_to_call`` -- at most once per event per week unless it gets
-clearly worse, plus a weekly summary after the configured weekday's session.
+Mails when the trend state switches or actual beta is more than ``drift``
+away from the target (and, if ``min_fall_to_call`` is set, when the index
+fall to a call drops below it) -- at most once per event per week unless it
+gets clearly worse, plus a weekly summary after the configured weekday's session.
 
 Nothing here can trade; the mail states numbers and a share count, not orders.
 """
@@ -152,8 +152,8 @@ def due_events(ev: dict, db: Database, force_summary: bool = False) -> list[dict
         key = f"lev_rule_sleeve_roll:{r['code']}"
         if r["roll_due"] and db.get_state(key) is None:
             out.append({"kind": "sleeve_roll", "key": key, "value": state["date"]})
-    fall = ev["fall_to_call"]
-    if fall is not None and fall < s["min_fall_to_call"]:
+    fall, floor = ev["fall_to_call"], s.get("min_fall_to_call")
+    if fall is not None and floor is not None and fall < floor:
         key = f"lev_rule_fall:{week}"
         last = db.get_state(key)
         if last is None or fall <= float(last) - WORSE_FALL:
@@ -233,9 +233,9 @@ def compose(ev: dict, events: list[dict], now: datetime) -> tuple[str, str]:
         if "delta" in part:
             extra = f"（Delta {part['delta']:.2f}/股）"
         lines.append(f"  - {_short(part['code'])} {part['beta_contribution']:+.2f}x{extra}")
-    lines.append(
-        f"离追保（指数再跌）：{notify._pct(fall)}（底线 {notify._pct(s['min_fall_to_call'])}）"
-    )
+    floor = s.get("min_fall_to_call")
+    floor_s = f"（底线 {notify._pct(floor)}）" if floor is not None else ""
+    lines.append(f"离追保（指数再跌）：{notify._pct(fall)}{floor_s}")
     lines += _sleeve_lines(ev, base)
     if ev.get("assigned"):
         lines += ["", "【被行权】"]
