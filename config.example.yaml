@@ -98,7 +98,10 @@ analysis:
   #   below: {vol_target: 0.20, cap: 1.0}
   #   drift: 0.5
   #   min_fall_to_call: 0.25
-  #   cap_at_milestone: 1.0   # 净资产达到上面 net_asset_milestone 后的杠杆上限；null 关闭
+  #   # 净资产达到上面 net_asset_milestone 后换用的稳健档（替换 above/below）；null 关闭
+  #   at_milestone:
+  #     above: {vol_target: 0.30, cap: 2.0}
+  #     below: {vol_target: 0.15, cap: 0.75}
 
 web:
   host: 127.0.0.1

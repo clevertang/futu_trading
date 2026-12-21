@@ -317,14 +317,33 @@ def test_disabled_without_config(tmp_path):
 # ---------- milestone cap, covered calls, assignments ----------
 
 
-def test_milestone_caps_the_target_only_once_reached():
-    assert leverage.milestone_cap(1.8, {"reached": False}, S) == (1.8, False)
-    assert leverage.milestone_cap(1.8, {"reached": True}, S) == (1.0, True)
-    assert leverage.milestone_cap(0.6, {"reached": True}, S) == (0.6, False)
-    assert leverage.milestone_cap(1.8, {"reached": True}, {**S, "cap_at_milestone": None}) == (
-        1.8,
-        False,
-    )
+def test_milestone_switches_to_the_calmer_profile_only_once_reached():
+    same, switched = leverage.milestone_profile(S, {"reached": False})
+    assert same is S and not switched
+    calm, switched = leverage.milestone_profile(S, {"reached": True})
+    assert switched
+    assert calm["above"] == {"vol_target": 0.30, "cap": 2.0}
+    assert calm["below"] == {"vol_target": 0.15, "cap": 0.75}
+    # 25% vol above the average: min(2.0, 0.30 / 0.25) = 1.2, not min(2.25, 1.4).
+    assert leverage.target_beta(True, 0.25, calm) == pytest.approx(1.2)
+    off = leverage.settings({"at_milestone": None})
+    assert leverage.milestone_profile(off, {"reached": True}) == (off, False)
+
+
+def test_mail_names_the_profile_before_and_after_the_milestone():
+    before = {"settings": S, "milestone": {"target": 50000, "progress_pct": 53.1}}
+    (line,) = leverage_watch._milestone_lines(before)
+    assert "53.1%" in line and "min(2.00, 30%" in line and "min(0.75, 15%" in line
+    calm, _ = leverage.milestone_profile(S, {"reached": True})
+    after = {"settings": calm, "milestone": {"target": 50000}, "at_milestone": True}
+    (line,) = leverage_watch._milestone_lines(after)
+    assert "已达" in line and "min(2.00, 30%" in line
+
+
+def test_at_milestone_merges_partial_overrides():
+    s = leverage.settings({"at_milestone": {"below": {"cap": 0.5}}})
+    assert s["at_milestone"]["below"] == {"vol_target": 0.15, "cap": 0.5}
+    assert s["at_milestone"]["above"] == {"vol_target": 0.30, "cap": 2.0}
 
 
 def _short_call(qty=2, strike=54.0, itm=False):

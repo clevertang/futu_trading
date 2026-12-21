@@ -26,7 +26,7 @@ from .analysis.leverage import (
     assignments,
     covered_calls,
     market_state,
-    milestone_cap,
+    milestone_profile,
     rebalance_hint,
     settings,
     target_beta,
@@ -85,8 +85,8 @@ def evaluate(cfg, db: Database) -> dict | None:
     holdings = (rep.get("portfolio") or {}).get("holdings_detail", [])
     net = (rep.get("equity") or {}).get("total_assets")
     actual = actual_beta(holdings, rep.get("options_monitor"), net, rates, fx, state["vol"])
-    target_raw = target_beta(state["above"], state["vol"], s)
-    target, capped = milestone_cap(target_raw, rep.get("milestone"), s)
+    s, at_milestone = milestone_profile(s, rep.get("milestone"))
+    target = target_beta(state["above"], state["vol"], s)
     hint = (
         rebalance_hint(
             actual["beta"],
@@ -115,8 +115,7 @@ def evaluate(cfg, db: Database) -> dict | None:
         "base": rep.get("base_currency") or fx.base,
         "fall_to_call": (rep.get("margin_model") or {}).get("index_fall_to_call"),
         "hint": hint,
-        "target_raw": target_raw,
-        "capped": capped,
+        "at_milestone": at_milestone,
         "milestone": rep.get("milestone"),
         "covered_calls": covered_calls(rep.get("options_monitor"), hint),
         "assigned": assignments(fresh),
@@ -186,7 +185,7 @@ def compose(ev: dict, events: list[dict], now: datetime) -> tuple[str, str]:
         f"（连续 {s['confirm_days']} 天超出 ±{s['band'] * 100:.0f}% 才切换）",
         f"{s['vol_days']} 日实际波动率（年化）：{st['vol'] * 100:.1f}%",
         f"规则目标：均线{side} → min({p['cap']:.2f}, {p['vol_target'] * 100:.0f}% ÷ "
-        f"{st['vol'] * 100:.1f}%) = {ev.get('target_raw', tgt):.2f}x",
+        f"{st['vol'] * 100:.1f}%) = {tgt:.2f}x",
         *_milestone_lines(ev),
         "",
         f"【账户（{base}）】",
@@ -255,17 +254,23 @@ def _rebuy_verdict(act: float | None, tgt: float, s: dict) -> str:
     return f"在目标附近，不需要买回（目标 {tgt:.2f}x，现在 {act:.2f}x）"
 
 
+def _profile_text(p: dict) -> str:
+    a, b = p["above"], p["below"]
+    return (
+        f"均线上方 min({a['cap']:.2f}, {a['vol_target'] * 100:.0f}% ÷ 波动率)，"
+        f"下方 min({b['cap']:.2f}, {b['vol_target'] * 100:.0f}% ÷ 波动率)"
+    )
+
+
 def _milestone_lines(ev: dict) -> list[str]:
-    m, cap = ev.get("milestone"), ev["settings"].get("cap_at_milestone")
-    if not m or cap is None:
+    m, s = ev.get("milestone"), ev["settings"]
+    if not m or not s.get("at_milestone"):
         return []
-    if m.get("reached"):
-        return [
-            f"已达净资产里程碑 {m['target']:,.0f} → 杠杆上限 {cap:.2f}x：目标 {ev['target']:.2f}x"
-        ]
+    if ev.get("at_milestone"):
+        return [f"已达净资产里程碑 {m['target']:,.0f}，用稳健档：{_profile_text(s)}"]
     return [
         f"净资产里程碑 {m['target']:,.0f}：已完成 {m['progress_pct']:.1f}%"
-        f"（达到后杠杆上限降到 {cap:.2f}x）"
+        f"（达到后换稳健档：{_profile_text(s['at_milestone'])}）"
     ]
 
 

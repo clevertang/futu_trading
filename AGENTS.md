@@ -145,8 +145,8 @@ zero rows across a multi-year pull.
   which carry no loan value. `maintenance_gap` flags rates gone stale.
 
 - `leverage` is the market-state leverage rule (target index beta from QQQ's
-  200-day average and 20-day realized vol, capped once
-  `net_asset_milestone` is reached), plus actual beta (3x ETFs by `beta`,
+  200-day average and 20-day realized vol, with a calmer
+  `at_milestone` profile once `net_asset_milestone` is reached), plus actual beta (3x ETFs by `beta`,
   options by delta), call assignments and covered-call coverage.
   `leverage_watch` mails it daily from `daily_report.sh`; see
   `analysis.leverage_rule` in `config.example.yaml`.
