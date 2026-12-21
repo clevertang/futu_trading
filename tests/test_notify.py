@@ -50,7 +50,8 @@ class FakeSMTP:
         FakeSMTP.sent.append(("login", user, pw))
 
     def send_message(self, msg):
-        FakeSMTP.sent.append(("send", msg["To"], msg["Subject"], msg.get_content()))
+        body = msg if msg.is_multipart() else msg.get_content()
+        FakeSMTP.sent.append(("send", msg["To"], msg["Subject"], body))
 
 
 def test_send_mail_uses_keychain_and_ssl():
@@ -67,6 +68,28 @@ def test_send_mail_uses_keychain_and_ssl():
     assert seen["args"] == ("tangxin-client", "me@example.com")
     assert FakeSMTP.sent[0] == ("login", "me@example.com", "secret-app-pw")
     assert FakeSMTP.sent[1][:3] == ("send", "me@example.com", "subj")
+
+
+def test_send_mail_with_html_attaches_text_html_and_cid_images():
+    FakeSMTP.sent = []
+    notify.send_mail(
+        "me@example.com",
+        "me@example.com",
+        "subj",
+        "plain body",
+        password_fn=lambda s, a: "pw",
+        smtp_factory=FakeSMTP,
+        html='<p>hi</p><img src="cid:qqq">',
+        images={"qqq": b"\x89PNG fake"},
+    )
+    msg = [e for e in FakeSMTP.sent if e[0] == "send"][0][3]
+    assert msg.is_multipart()
+    assert msg.get_body(("plain",)).get_content().strip() == "plain body"
+    assert "cid:qqq" in msg.get_body(("html",)).get_content()
+    imgs = [p for p in msg.walk() if p.get_content_type() == "image/png"]
+    assert len(imgs) == 1
+    assert imgs[0]["Content-ID"] == "<qqq>"
+    assert imgs[0].get_content() == b"\x89PNG fake"
 
 
 def test_password_never_in_message():
