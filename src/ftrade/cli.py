@@ -395,6 +395,7 @@ def cmd_market_mail(args, cfg) -> int:
 
 def cmd_leverage_check(args, cfg) -> int:
     from datetime import datetime
+    from pathlib import Path
 
     from . import leverage_watch
 
@@ -409,6 +410,7 @@ def cmd_leverage_check(args, cfg) -> int:
             force_summary=args.summary,
             log_path=log_path,
             echo=console.print,
+            html_out=Path(args.html_out) if args.html_out else None,
         )
 
 
@@ -474,6 +476,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("leverage-check", help="按均线+波动率规则检查杠杆，偏离时发邮件提醒")
     s.add_argument("--dry-run", action="store_true", help="只打印邮件内容，不发信、不记状态")
     s.add_argument("--summary", action="store_true", help="无论星期几都附上周报")
+    s.add_argument("--html-out", help="演练时把 HTML 写到这个文件，方便用浏览器预览")
     s.set_defaults(func=cmd_leverage_check)
 
     s_serve = sub.add_parser("serve", help="启动本地 Web 面板")
