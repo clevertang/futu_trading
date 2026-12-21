@@ -360,6 +360,39 @@ def cmd_margin_watch(args, cfg) -> int:
             raise
 
 
+def cmd_market_mail(args, cfg) -> int:
+    from datetime import datetime
+    from pathlib import Path
+
+    from . import market_mail
+
+    now = datetime.now().astimezone()
+    if not args.force and not market_mail.in_open_window(now):
+        return 0  # outside 09:35-10:30 New York: do not even connect to OpenD
+    log_path = project_root() / "reports" / "market_open.log"
+    with _db(cfg) as db:
+        if args.opend_down:
+            return market_mail.report_open_failure(cfg, db, now, "OpenD 未连接", log_path=log_path)
+        try:
+            with build_gateway(cfg, args.source) as gw:
+                return market_mail.run_open(
+                    cfg,
+                    db,
+                    gw,
+                    now,
+                    dry_run=args.dry_run,
+                    html_out=Path(args.html_out) if args.html_out else None,
+                    log_path=log_path,
+                    echo=console.print,
+                )
+        except Exception as exc:
+            if not args.dry_run:
+                market_mail.report_open_failure(
+                    cfg, db, now, f"查询出错：{type(exc).__name__}", log_path=log_path
+                )
+            raise
+
+
 def cmd_leverage_check(args, cfg) -> int:
     from datetime import datetime
 
@@ -428,6 +461,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--opend-down", action="store_true", help=argparse.SUPPRESS)
     s.add_argument("--source", choices=["futu", "mock"], default="futu", help="数据源")
     s.set_defaults(func=cmd_margin_watch)
+
+    s = sub.add_parser("market-mail", help="美股开盘后发一封今晚加仓/减仓的提醒邮件")
+    s.add_argument("--session", choices=["open"], default="open", help="目前只有开盘")
+    s.add_argument("--dry-run", action="store_true", help="只打印邮件内容，不发信、不记状态")
+    s.add_argument("--html-out", help="演练时把 HTML 写到这个文件，方便用浏览器预览")
+    s.add_argument("--force", action="store_true", help="不在 9:35-10:30（纽约）也运行一次")
+    s.add_argument("--opend-down", action="store_true", help=argparse.SUPPRESS)
+    s.add_argument("--source", choices=["futu", "mock"], default="futu", help="数据源")
+    s.set_defaults(func=cmd_market_mail)
 
     s = sub.add_parser("leverage-check", help="按均线+波动率规则检查杠杆，偏离时发邮件提醒")
     s.add_argument("--dry-run", action="store_true", help="只打印邮件内容，不发信、不记状态")
