@@ -1,18 +1,31 @@
 name: CI
 
+# main takes local --no-ff merges (no PRs), so push is the run that matters.
+# Docs-only changes do not touch anything this workflow checks.
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - ".claude/**"
+      - ".agents/**"
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - ".claude/**"
+      - ".agents/**"
+  workflow_dispatch:
 
 # Least privilege: nothing here writes to the repo.
 permissions:
   contents: read
 
-# A new push to a PR makes the in-flight run obsolete.
+# A new push to a PR makes the in-flight run obsolete; runs on main all finish.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   PIP_DISABLE_PIP_VERSION_CHECK: "1"
@@ -32,7 +45,8 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
 
-      - run: pip install -e ".[dev]"
+      # Only ruff is needed here; same spec as the dev extra in pyproject.toml.
+      - run: pip install "ruff>=0.4"
 
       - name: ruff check
         run: ruff check --output-format=github src tests scripts
@@ -90,6 +104,8 @@ jobs:
         run: pytest --cov=ftrade --cov-report=term-missing --cov-report=xml
 
       - name: Re-run under varied PYTHONHASHSEED
+        # Hash salting is not version-specific, so one interpreter is enough.
+        if: matrix.python-version == '3.12'
         # CPython salts str hashing per process. A single green run does not
         # prove the suite is stable -- test_end_to_end failed on ~60% of seeds
         # before the mock gateway was given a deterministic seed. Cheap
