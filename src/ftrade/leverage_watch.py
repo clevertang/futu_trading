@@ -1,11 +1,12 @@
-"""Daily leverage-rule check: mail the owner when the account drifts from the rule.
+"""Daily leverage-rule check: the close mail, one per US session.
 
 Runs after the daily sync (scripts/daily_report.sh), on the main database:
 the signal's daily closes and the day's position snapshot are both there.
-Mails when the trend state switches or actual beta is more than ``drift``
-away from the target (and, if ``min_fall_to_call`` is set, when the index
-fall to a call drops below it) -- at most once per event per week unless it
-gets clearly worse, plus a weekly summary after the configured weekday's session.
+Sends one HTML mail per signal date (``mailview.render_close``) with the
+recap, and puts due events on top: the trend state switching, actual beta
+more than ``drift`` away from the target, call assignments, the call sleeve
+(and, if ``min_fall_to_call`` is set, the index fall to a call below it).
+Each event is recorded once per week unless it gets clearly worse.
 
 Nothing here can trade; the mail states numbers and a share count, not orders.
 """
@@ -39,6 +40,7 @@ from .storage.db import Database
 log = logging.getLogger(__name__)
 
 REGIME_KEY = "lev_rule_regime"
+CLOSE_KEY = "lev_rule_close"  # one close mail per signal date
 ASSIGN_KEY = "lev_rule_assign_seen"  # create_time of the newest deal already checked
 ASSIGN_LOOKBACK_DAYS = 4  # first run only: how far back to look for assignments
 WORSE_DRIFT = 0.25  # re-mail the same week only when the gap grows this much
@@ -76,13 +78,32 @@ def evaluate(cfg, db: Database) -> dict | None:
     closes = pd.Series(kl["close"].to_numpy(), index=kl["time_key"].astype(str).str[:10])
     prev_raw = db.get_state(REGIME_KEY)
     prev = None if prev_raw is None else prev_raw == "above"
-    state = market_state(closes, prev, s)
+    if market_state(closes, prev, s) is None:
+        return {"settings": s, "error": f"{s['signal']} 日线不足 {s['ma_days']} 天"}
+    rep = build_report(db, cfg, base=_report_base(cfg))
+    return evaluate_from(cfg, closes, prev, rep, repo.deals(db), db.get_state(ASSIGN_KEY))
+
+
+def evaluate_from(
+    cfg,
+    closes: pd.Series,
+    prev_above: bool | None,
+    rep: dict,
+    deals: pd.DataFrame,
+    assign_seen: str | None,
+) -> dict | None:
+    """The rule's numbers from given inputs: daily closes (oldest first, the
+    last one may be a live price), the previous regime, a built report and
+    the deals. The open mail feeds it live data; `evaluate` the main DB."""
+    s = settings(getattr(cfg.analysis, "leverage_rule", None))
+    if s is None:
+        return None
+    state = market_state(closes, prev_above, s)
     if state is None:
         return {"settings": s, "error": f"{s['signal']} 日线不足 {s['ma_days']} 天"}
 
     base = _report_base(cfg)
     fx = _fx(cfg, base)
-    rep = build_report(db, cfg, base=base)
     rates = cfg.analysis.margin_rates or {}
     holdings = (rep.get("portfolio") or {}).get("holdings_detail", [])
     net = (rep.get("equity") or {}).get("total_assets")
@@ -107,8 +128,7 @@ def evaluate(cfg, db: Database) -> dict | None:
         if actual
         else []
     )
-    deals = repo.deals(db)
-    seen = db.get_state(ASSIGN_KEY) or (
+    seen = assign_seen or (
         (date.fromisoformat(state["date"]) - pd.Timedelta(days=ASSIGN_LOOKBACK_DAYS)).isoformat()
     )
     fresh = deals[deals["create_time"].astype(str) > seen] if not deals.empty else deals
@@ -130,6 +150,7 @@ def evaluate(cfg, db: Database) -> dict | None:
         "milestone": rep.get("milestone"),
         "covered_calls": covered_calls(rule_opts, hint),
         "assigned": assignments(fresh),
+        "equity_curve": rep.get("equity_curve") or [],
         "assign_upto": str(fresh["create_time"].astype(str).max()) if not fresh.empty else seen,
     }
 
@@ -345,6 +366,53 @@ def _log_line(path: Path, now: datetime, text: str) -> None:
         f.write(f"{now:%Y-%m-%d %H:%M} | {text}\n")
 
 
+def _session_of(snap_date: str) -> str:
+    """The New York session a snapshot closes: the daily sync runs on the
+    Tokyo morning after it, so the previous weekday (Sat-Mon -> Friday)."""
+    d = date.fromisoformat(snap_date) - pd.Timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= pd.Timedelta(days=1)
+    return d.isoformat()
+
+
+def equity_changes(curve: list[dict], day: str) -> tuple[float | None, float | None]:
+    """Net-asset change since the previous session, and on a Friday since a week before."""
+    by_session: dict[str, float] = {}
+    for p in curve or []:
+        v = p.get("total_assets")
+        session = _session_of(str(p["snap_date"])[:10])
+        if v and session <= day:
+            by_session[session] = float(v)  # curve is date-ordered: the last one wins
+    pts = sorted(by_session.items())
+    if len(pts) < 2:
+        return None, None
+    last = pts[-1][1]
+    prev_weekday = _session_of(pts[-1][0])  # the session before the last one
+    day_change = last / pts[-2][1] - 1 if pts[-2][0] == prev_weekday else None
+    week_change = None
+    if date.fromisoformat(day).weekday() == 4:
+        cutoff = (date.fromisoformat(day) - pd.Timedelta(days=7)).isoformat()
+        earlier = [v for d, v in pts if d <= cutoff]
+        if earlier:
+            week_change = last / earlier[-1] - 1
+    return day_change, week_change
+
+
+def _close_images(ev: dict, closes: pd.Series | None) -> dict[str, bytes]:
+    from . import charts
+
+    images = {}
+    for cid, draw in (
+        ("signal", lambda: charts.signal_chart(closes, ev["settings"])),
+        ("equity", lambda: charts.equity_chart(ev["equity_curve"])),
+    ):
+        try:
+            images[cid] = draw()
+        except Exception as exc:  # a chart must never cost the mail
+            log.warning("收盘邮件图表 %s 生成失败：%s", cid, exc)
+    return images
+
+
 def run_leverage_check(
     cfg,
     db: Database,
@@ -354,8 +422,12 @@ def run_leverage_check(
     force_summary: bool = False,
     log_path: Path = Path("reports/leverage_rule.log"),
     echo=print,
+    html_out: Path | None = None,
 ) -> int:
-    """One check. Returns 1 only when a due mail failed to send."""
+    """The daily close mail: one per signal date, with any due events on top.
+
+    Returns 1 only when the mail failed to send; then nothing is recorded and
+    the next run tries again."""
     ev = evaluate(cfg, db)
     if ev is None:
         log.info("未配置 analysis.leverage_rule，跳过杠杆规则检查")
@@ -367,9 +439,11 @@ def run_leverage_check(
 
     events = due_events(ev, db, force_summary=force_summary)
     st, act = ev["state"], ev["actual"]
-    kinds = ",".join(e["kind"] for e in events)
+    close_key = f"{CLOSE_KEY}:{st['date']}"
+    due = dry_run or db.get_state(close_key) is None
+    kinds = ",".join(e["kind"] for e in events) or "收盘"
     # A dry run sends nothing; saying "发信" there read as a mail that never came.
-    mail = (f" | 演练，会发信 {kinds}" if dry_run else f" | 发信 {kinds}") if events else ""
+    mail = (f" | 演练，会发信 {kinds}" if dry_run else f" | 发信 {kinds}") if due else ""
     _log_line(
         log_path,
         now,
@@ -378,11 +452,29 @@ def run_leverage_check(
         if act
         else "实际杠杆算不出（缺净资产）",
     )
-    subject, body = compose(ev, events, now)
+    from . import mailview
+
+    day_change, week_change = equity_changes(ev["equity_curve"], st["date"])
+    subject, html, body = mailview.render_close(
+        ev,
+        events,
+        day_change,
+        week_change,
+        now,
+        stale=db.get_state("last_sync_status") == "partial",
+    )
+    if due:
+        kl = repo.klines(db, ev["settings"]["signal"])
+        closes = pd.Series(kl["close"].to_numpy(), index=kl["time_key"].astype(str).str[:10])
+        images = _close_images(ev, closes)
     if dry_run:
+        if html_out:
+            from .market_mail import _inline_images
+
+            Path(html_out).write_text(_inline_images(html, images), encoding="utf-8")
         echo(subject + "\n\n" + body)
         return 0
-    if events:
+    if due:
         a = cfg.analysis.margin_alert or {}
         if not a.get("email_to") or not a.get("smtp_user"):
             log.warning("analysis.margin_alert 缺少 email_to / smtp_user，杠杆提醒无法发信")
@@ -394,6 +486,8 @@ def run_leverage_check(
                 subject,
                 body,
                 service=a.get("keychain_service", notify.DEFAULT_SERVICE),
+                html=html,
+                images=images,
             )
         except Exception as exc:
             log.error("杠杆提醒邮件发送失败：%s", exc)
@@ -401,7 +495,10 @@ def run_leverage_check(
             return 1  # nothing recorded: the next run tries again
         for e in events:
             db.set_state(e["key"], e["value"])
+        db.set_state(close_key, now.isoformat(timespec="minutes"))
+        # Only with a sent mail: a regime switch or an assignment seen on a
+        # run that sends nothing must still reach the next session's mail.
+        db.set_state(REGIME_KEY, "above" if st["above"] else "below")
+        db.set_state(ASSIGN_KEY, ev["assign_upto"])
         log.info("已发送杠杆提醒：%s", subject)
-    db.set_state(REGIME_KEY, "above" if st["above"] else "below")
-    db.set_state(ASSIGN_KEY, ev["assign_upto"])
     return 0

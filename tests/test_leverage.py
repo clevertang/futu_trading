@@ -182,7 +182,7 @@ class Outbox:
     def __call__(self, to, user, subject, body, **kw):
         if self.fail:
             raise OSError("smtp down")
-        self.mails.append((subject, body))
+        self.mails.append((subject, body, kw))
 
 
 def _cfg(**rule):
@@ -241,21 +241,65 @@ def test_first_run_records_state_and_mails_on_drift(tmp_path):
     assert len(out.mails) == 1
 
 
-def test_quiet_when_on_target_midweek(tmp_path):
+def test_on_target_midweek_sends_only_the_recap(tmp_path):
     cfg = _cfg(drift=50)  # never drifts
     db = _db(tmp_path, cfg, CALM_UP, WED)
     out = Outbox()
     leverage_watch.run_leverage_check(cfg, db, NOW, sender=out, log_path=tmp_path / "l.log")
-    assert out.mails == []
+    assert len(out.mails) == 1
+    subject, _body, kw = out.mails[0]
+    assert subject.startswith("【ftrade·收盘】净资产")
+    assert "cid:signal" in kw["html"] and "cid:equity" in kw["html"]
+    assert set(kw["images"]) == {"signal", "equity"}
 
 
-def test_friday_session_sends_the_weekly_summary_once(tmp_path):
+def test_close_mail_not_repeated_for_the_same_signal_date(tmp_path):
+    cfg = _cfg(drift=50)
+    db = _db(tmp_path, cfg, CALM_UP, WED)
+    out = Outbox()
+    for _ in range(2):  # e.g. the Monday 08:30 run after Friday's session
+        leverage_watch.run_leverage_check(cfg, db, NOW, sender=out, log_path=tmp_path / "l.log")
+    assert len(out.mails) == 1
+
+
+def test_friday_close_mail_has_the_week_line(tmp_path):
     cfg = _cfg(drift=50)
     db = _db(tmp_path, cfg, CALM_UP, FRI)
     out = Outbox()
     for _ in range(2):
         leverage_watch.run_leverage_check(cfg, db, NOW, sender=out, log_path=tmp_path / "l.log")
-    assert len(out.mails) == 1 and out.mails[0][0].startswith("【ftrade】杠杆周报")
+    assert len(out.mails) == 1 and out.mails[0][0].startswith("【ftrade·收盘】")
+
+
+def test_equity_changes_map_tokyo_snapshots_to_their_session():
+    # Snapshots carry the Tokyo date of the morning after the session; the
+    # Saturday-to-Monday ones all hold Friday's close, and the last one wins.
+    curve = [
+        {"snap_date": "2026-12-12", "total_assets": 100.0},  # Fri 12-11 session
+        {"snap_date": "2026-12-15", "total_assets": 104.0},  # Mon 12-14
+        {"snap_date": "2026-12-18", "total_assets": 108.0},  # Thu 12-17
+        {"snap_date": "2026-12-19", "total_assets": 109.0},  # Fri 12-18
+        {"snap_date": "2026-12-21", "total_assets": 110.0},  # Fri 12-18, Monday re-sync
+    ]
+    day, week = leverage_watch.equity_changes(curve, "2026-12-18")
+    assert day == pytest.approx(110 / 108 - 1)
+    assert week == pytest.approx(110 / 100 - 1)
+    day17, week17 = leverage_watch.equity_changes(curve, "2026-12-17")
+    assert day17 is None  # 12-15 and 12-16 are missing
+    assert week17 is None  # not a Friday
+    assert leverage_watch.equity_changes([], "2026-12-18") == (None, None)
+    # A missing session in between: no "today" figure rather than a mislabelled one.
+    gap = [curve[1], curve[4]]  # 12-14 then 12-18
+    assert leverage_watch.equity_changes(gap, "2026-12-18")[0] is None
+
+
+def test_partial_sync_banner(tmp_path):
+    cfg = _cfg(drift=50)
+    db = _db(tmp_path, cfg, CALM_UP, WED)
+    db.set_state("last_sync_status", "partial")
+    out = Outbox()
+    leverage_watch.run_leverage_check(cfg, db, NOW, sender=out, log_path=tmp_path / "l.log")
+    assert "数据可能不完整" in out.mails[0][2]["html"]
 
 
 def test_regime_switch_mails_and_names_the_cross(tmp_path):
@@ -422,7 +466,7 @@ def test_an_assignment_mails_once_with_the_rebuy_verdict(tmp_path):
     for _ in range(2):
         leverage_watch.run_leverage_check(cfg, db, NOW, sender=out, log_path=tmp_path / "l.log")
     assert len(out.mails) == 1
-    subject, body = out.mails[0]
+    subject, body, _kw = out.mails[0]
     assert "TQQQ 被行权卖出 100 股" in subject and "【被行权】" in body
     assert db.get_state(leverage_watch.ASSIGN_KEY) >= "2026-12-15 02:05:54"
 
@@ -529,3 +573,87 @@ def test_fall_to_call_alerts_only_when_a_floor_is_configured(tmp_path):
     subject, body = leverage_watch.compose(ev, [fall], NOW)
     assert "低于底线 25.0%" in subject
     assert "离追保（指数再跌）：14.0%（底线 25.0%）" in body
+
+
+# ---------- evaluate from inputs, and the switch preview ----------
+
+
+def test_evaluate_from_matches_evaluate_on_the_mock_db(tmp_path):
+    from ftrade.analysis import build_report
+    from ftrade.storage import repo
+
+    cfg = _cfg()
+    db = _db(tmp_path, cfg, CALM_UP, WED)
+    kl = repo.klines(db, "US.QQQ")
+    closes = pd.Series(kl["close"].to_numpy(), index=kl["time_key"].astype(str).str[:10])
+    rep = build_report(db, cfg, base="USD")
+    got = leverage_watch.evaluate_from(cfg, closes, None, rep, repo.deals(db), None)
+    want = leverage_watch.evaluate(cfg, db)
+    assert got.keys() == want.keys()
+    for k in want:
+        assert got[k] == want[k], k
+
+
+def _flat_closes(n=200, px=100.0, yesterday=None, today=100.0):
+    vals = [px] * (n - 1)
+    if yesterday is not None:
+        vals[-1] = yesterday
+    vals.append(today)
+    return pd.Series(vals, index=[f"d{i:03d}" for i in range(n)])
+
+
+def test_switch_preview_price_puts_today_exactly_on_the_band():
+    p = leverage.switch_preview(_flat_closes(), False, S)
+    assert p["side"] == "above"
+    assert p["price"] == pytest.approx(1.01 * 199 * 100 / (200 - 1.01))
+    assert p["days_left"] == 2
+    assert p["target_after"] == pytest.approx(leverage.target_beta(True, p["vol"], S))
+    # The price really is the band edge: today at that close sits at +1.00%.
+    c = _flat_closes(today=p["price"])
+    assert c.iloc[-1] / c.mean() - 1 == pytest.approx(0.01)
+
+
+def test_switch_preview_counts_yesterday_already_past_the_band():
+    p = leverage.switch_preview(_flat_closes(n=260, yesterday=103.0), False, S)
+    assert p["days_left"] == 1
+
+
+def test_switch_preview_from_above_looks_at_the_lower_band():
+    p = leverage.switch_preview(_flat_closes(), True, S)
+    assert p["side"] == "below"
+    assert p["price"] == pytest.approx(0.99 * 199 * 100 / (200 - 0.99))
+
+
+def test_assignment_seen_after_the_close_mail_waits_for_the_next_one(tmp_path):
+    cfg = _cfg(drift=50)
+    db = _db(tmp_path, cfg, CALM_UP, WED)
+    out = Outbox()
+    leverage_watch.run_leverage_check(cfg, db, NOW, sender=out, log_path=tmp_path / "l.log")
+    db.upsert(
+        "deals",
+        [
+            {
+                "deal_id": "a1",
+                "acc_id": 1,
+                "code": "US.TQQQ261211C50000",
+                "trd_side": "BUY_BACK",
+                "qty": 1,
+                "price": 0.0,
+                "create_time": "2026-12-16 23:05:53",
+            },
+            {
+                "deal_id": "a2",
+                "acc_id": 1,
+                "code": "US.TQQQ",
+                "trd_side": "SELL",
+                "qty": 100,
+                "price": 50.0,
+                "create_time": "2026-12-16 23:05:54",
+            },
+        ],
+    )
+    # Same signal date (the Monday 08:30 run): no mail, and the assignment
+    # must still be there for the next session's mail.
+    leverage_watch.run_leverage_check(cfg, db, NOW, sender=out, log_path=tmp_path / "l.log")
+    assert len(out.mails) == 1
+    assert leverage_watch.evaluate(cfg, db)["assigned"]

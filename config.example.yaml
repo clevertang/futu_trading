@@ -87,11 +87,12 @@ analysis:
   #   email_to: you@gmail.com
   #   smtp_user: you@gmail.com
   #   keychain_service: tangxin-client
-  # 杠杆规则提醒（ftrade leverage-check，每天同步后运行；发信设置沿用上面的
-  # margin_alert）：QQQ 在 200 日均线上方时目标指数杠杆 = min(2.25, 35% ÷ 20 日
-  # 波动率)，下方时 = min(1.0, 20% ÷ 波动率)。均线状态切换、实际杠杆偏离目标超过
-  # drift 时发信（设了 min_fall_to_call 时，离追保低于它也发信），每周五收盘后
-  # 附周报。配置任意一个键即启用，没写的键用默认值：
+  # 杠杆规则提醒（发信设置沿用上面的 margin_alert）：QQQ 在 200 日均线上方时目标
+  # 指数杠杆 = min(2.25, 35% ÷ 20 日波动率)，下方时 = min(1.0, 20% ÷ 波动率)。
+  # ftrade leverage-check 每天同步后发一封收盘邮件；均线状态切换、实际杠杆偏离
+  # 目标超过 drift、期权被行权时写在标题和最上面（设了 min_fall_to_call 时，离
+  # 追保低于它也算）。ftrade market-mail 在纽约 9:35-10:30 发开盘邮件：按实时
+  # 价格算今晚该加仓还是减仓。配置任意一个键即启用，没写的键用默认值：
   # leverage_rule:
   #   signal: US.QQQ
   #   above: {vol_target: 0.35, cap: 2.25}

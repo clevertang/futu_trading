@@ -60,6 +60,13 @@ class Gateway(Protocol):
         actually traded, which valuing a past holding needs."""
         ...
 
+    def get_snapshot(self, codes: list[str]) -> pd.DataFrame:
+        """code, last_price, prev_close, update_time -- a read-only live quote.
+
+        `update_time` is the exchange's local time ("YYYY-MM-DD HH:MM:SS");
+        its date tells whether the quote is from today's session."""
+        ...
+
     def get_cash_flow(self, acc_id: int, clearing_date: str) -> pd.DataFrame:
         """cashflow_id, cashflow_type, cashflow_direction, cashflow_amount —— 非交易资金流水。"""
         ...

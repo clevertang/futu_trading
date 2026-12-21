@@ -74,9 +74,9 @@ read -r OPEND_HOST OPEND_PORT < <(
     exit 1
   fi
   "$FTRADE" report --json "$JSON_FILE" || exit 1
-  # Leverage rule: mails only when the trend state switches, the account
-  # drifts from the target, or the week's summary is due. Its own failure
-  # must not hide the report above, so it is reported and the run goes on.
+  # Leverage rule: the daily close mail (recap, events on top), once per
+  # session. Its own failure must not hide the report above, so it is
+  # reported and the run goes on.
   "$FTRADE" leverage-check || echo "leverage-check failed, see above"
   [ "$sync_rc" -eq 3 ] && { echo "sync was partial, see the failed list above"; exit 3; }
   exit 0

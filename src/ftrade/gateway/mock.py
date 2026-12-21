@@ -215,6 +215,21 @@ class MockGateway:
         """The mock account trades for free; fees are a live-broker concern."""
         return pd.DataFrame(columns=["order_id", "fee_amount", "fee_details"])
 
+    def get_snapshot(self, codes: list[str]) -> pd.DataFrame:
+        rows = []
+        for code in codes:
+            series = self.prices.get(code) or _price_series(code, 100.0, 30)
+            days = sorted(series)
+            rows.append(
+                {
+                    "code": code,
+                    "last_price": series[days[-1]],
+                    "prev_close": series[days[-2]],
+                    "update_time": f"{days[-1]} 09:35:00",
+                }
+            )
+        return pd.DataFrame(rows, columns=["code", "last_price", "prev_close", "update_time"])
+
     def get_klines(self, code: str, start: str, end: str, adjusted: bool = True) -> pd.DataFrame:
         # Mock prices carry no dividends, so adjusted and traded are the same.
         series = self.prices.get(code, {})

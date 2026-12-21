@@ -106,6 +106,17 @@ scripts/install_margin_watch.sh test-email  # 发一封测试邮件，确认通�
 scripts/install_margin_watch.sh status
 ```
 
+杠杆规则另有两封带图表的邮件（规则见 `config.example.yaml` 的
+`leverage_rule` 注释）：每天同步后的收盘邮件（`ftrade leverage-check`，由
+`daily_report.sh` 调用），和纽约 9:35–10:30 按实时价格算出"今晚加仓还是减仓"
+的开盘邮件（`ftrade market-mail --session open`）。开盘邮件这样安装：
+
+```bash
+scripts/install_market_open.sh          # 每 10 分钟跑一次，窗口外直接退出
+scripts/install_market_open.sh status
+ftrade market-mail --session open --force --dry-run --html-out /tmp/open.html  # 预览
+```
+
 看板「资金构成」里的「追保提醒线」给出 QQQ 跌到多少时只剩 3%，可以照着在
 富途 App 里设一个 QQQ 价格提醒作为第二道提醒。
 

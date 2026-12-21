@@ -47,12 +47,16 @@ class _TradeCtx:
 
 class _QuoteCtx:
     pages: list = []
+    snapshots: list = []
 
     def __init__(self, host, port):
         self.closed = False
 
     def request_history_kline(self, code, page_req_key=None, **kw):
         return _QuoteCtx.pages.pop(0)
+
+    def get_market_snapshot(self, codes):
+        return _QuoteCtx.snapshots.pop(0)
 
     def close(self):
         self.closed = True
@@ -186,3 +190,28 @@ def test_every_sdk_call_goes_through_request():
         ):
             offenders.append(f"line {node.lineno}: ctx.{node.attr}")
     assert not offenders, offenders
+
+
+def test_snapshot_goes_through_request_and_normalizes(gw):
+    raw = pd.DataFrame(
+        [
+            {
+                "code": "US.QQQ",
+                "last_price": 680.1,
+                "prev_close_price": 676.72,
+                "update_time": "2026-12-21 09:36:02",
+                "volume": 1,
+            }
+        ]
+    )
+    _QuoteCtx.snapshots = [(RET_ERROR, "high frequency"), (RET_OK, raw)]
+    df = gw.get_snapshot(["US.QQQ"])
+    assert df.to_dict("records") == [
+        {
+            "code": "US.QQQ",
+            "last_price": 680.1,
+            "prev_close": 676.72,
+            "update_time": "2026-12-21 09:36:02",
+        }
+    ]
+    assert 5.0 in gw.sleeps  # retried through _request

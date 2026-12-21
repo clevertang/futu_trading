@@ -87,11 +87,23 @@ def send_mail(
     password_fn=keychain_password,
     smtp_factory=smtplib.SMTP_SSL,
     service: str = DEFAULT_SERVICE,
+    html: str | None = None,
+    images: dict[str, bytes] | None = None,
 ) -> None:
-    """Send one plain-text mail from `user` to `to` over SMTPS."""
+    """Send one mail from `user` to `to` over SMTPS.
+
+    Plain text by default. With `html`, the text stays as the alternative for
+    plain clients and each of `images` rides along as a related PNG that the
+    HTML references as ``cid:<key>`` -- Gmail drops data: URIs and <svg>.
+    """
     msg = EmailMessage()
     msg["From"], msg["To"], msg["Subject"] = user, to, subject
     msg.set_content(body)
+    if html is not None:
+        msg.add_alternative(html, subtype="html")
+        html_part = msg.get_payload()[1]
+        for cid, png in (images or {}).items():
+            html_part.add_related(png, "image", "png", cid=f"<{cid}>")
     password = password_fn(service, user)
     with smtp_factory(
         SMTP_HOST, SMTP_PORT, context=ssl.create_default_context(), timeout=30
