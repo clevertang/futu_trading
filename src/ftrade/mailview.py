@@ -17,7 +17,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from . import notify
-from .leverage_watch import _short, compose
+from .leverage_watch import _short, compose, hint_text
 
 NY = ZoneInfo("America/New_York")
 
@@ -189,10 +189,7 @@ def _hint_lines(ev: dict) -> list[str]:
         return [f"偏差在 ±{s['drift']:.2f}x 以内，不需要调整。"]
     if not ev["hint"]:
         return ["算不出股数（缺少现价）。"]
-    out = [
-        f"{h['side']} {_short(h['code'])} 约 {h['shares']} 股（现价 {h['price']:.2f}）"
-        for h in ev["hint"]
-    ]
+    out = [hint_text(h) for h in ev["hint"]]
     if act < ev["target"]:
         out.append("加仓前请确认融资额度（初始保证金）够用。")
     return out
@@ -268,11 +265,13 @@ def render_open(
     word, accent = verdict(ev)
     act_s, tgt_s = _beta_pair(ev)
     h = ev["hint"][0] if ev["hint"] and word in ("减仓", "加仓") else None
-    what = f" {_short(h['code'])} 约 {h['shares']} 股" if h else ""
+    what = f" {_short(h['code'])}" if h else ""
+    if h and h["shares"]:
+        what += f" 约 {h['shares']} 股"
     subject = f"【ftrade·开盘】{word}{what}｜目标 {tgt_s} / 实际 {act_s}"
 
     if h:
-        detail = f"{h['side']} {_short(h['code'])} 约 {h['shares']} 股 · 现价 {h['price']:.2f}"
+        detail = "；".join(hint_text(x) for x in ev["hint"])
     elif word == "算不出":
         detail = "缺净资产，实际杠杆算不出；请在富途 App 里自己核对"
     elif word == "不动":

@@ -8,7 +8,9 @@ The rule, backtested on the Nasdaq-100 1986-2026 before it was adopted:
 - volatility: realized volatility of the last ``vol_days`` daily returns,
   annualized;
 - target beta = min(cap, vol_target / volatility), with a larger cap and
-  vol target above the average than below it.
+  vol target above the average than below it;
+- adds buy the signal ETF up to 100% of net assets and the 3x ETF beyond
+  that, so little is borrowed; cuts sell the 3x ETF first.
 
 "Beta" here is index exposure per unit of net assets: a 3x ETF counts three
 times its market value (``beta`` in ``analysis.margin_rates``), and option
@@ -20,6 +22,8 @@ from __future__ import annotations
 
 import math
 from copy import deepcopy
+from datetime import date, datetime, time
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -28,12 +32,14 @@ from .instruments import parse_option
 
 DEFAULTS: dict = {
     "signal": "US.QQQ",
+    # Bought once the signal ETF fills 100% of net assets. None: signal only.
+    "leveraged": "US.TQQQ",
     "ma_days": 200,
     "vol_days": 20,
     "band": 0.01,
     "confirm_days": 2,
-    "above": {"vol_target": 0.35, "cap": 2.25},
-    "below": {"vol_target": 0.20, "cap": 1.0},
+    "above": {"vol_target": 0.30, "cap": 2.0},
+    "below": {"vol_target": 0.25, "cap": 1.25},
     # Mail when |actual - target| beta exceeds this.
     "drift": 0.5,
     # Mail when the index fall to a margin call is below this.
@@ -42,14 +48,10 @@ DEFAULTS: dict = {
     "min_fall_to_call": None,
     # Weekly summary after this New York weekday's session (Mon=0 ... Fri=4).
     "summary_weekday": 4,
-    # Once net assets reach analysis.net_asset_milestone, these replace
-    # `above` / `below`: the same rule with less risk (backtest 1986-2026:
-    # max drawdown -52% instead of -63% for 1.6 points of yearly return).
-    # None keeps one profile throughout.
-    "at_milestone": {
-        "above": {"vol_target": 0.30, "cap": 2.0},
-        "below": {"vol_target": 0.15, "cap": 0.75},
-    },
+    # Once net assets have reached analysis.net_asset_milestone, these replace
+    # `above` / `below` for good (falling back does not undo it). A side left
+    # out keeps its line. None keeps one profile throughout.
+    "at_milestone": {"below": {"vol_target": 0.15, "cap": 0.75}},
     # Long calls on these underlyings are a separate conviction bet, written
     # off in advance: the rule sizes the rest of the book without them, and
     # the mail tracks them on their own. Sell or roll `roll_days` before
@@ -57,6 +59,8 @@ DEFAULTS: dict = {
     "sleeve": {"underlyings": ["US.QQQ"], "roll_days": 90},
 }
 CONTRACT_SIZE = 100  # US equity options
+NEW_YORK = ZoneInfo("America/New_York")
+EXPIRY_CLOSE = time(16, 0)
 TRADING_DAYS = 252
 
 
@@ -158,6 +162,20 @@ def option_delta(kind: str, spot: float, strike: float, years: float, sigma: flo
     return _norm_cdf(d1) if kind == "CALL" else _norm_cdf(d1) - 1.0
 
 
+def years_left(option: dict, now: datetime | None = None) -> float:
+    """Years until the option stops trading: 16:00 New York on its expiry date.
+
+    `days_to_expiry` counts whole local (Tokyo) dates, which calls a contract
+    expired while its last session is still open; it is only the fallback for
+    a row without an expiry date.
+    """
+    if not option.get("expiry"):
+        return max(int(option.get("days_to_expiry") or 0), 0) / 365
+    now = now or datetime.now(NEW_YORK)
+    end = datetime.combine(date.fromisoformat(option["expiry"]), EXPIRY_CLOSE, NEW_YORK)
+    return max((end - now).total_seconds(), 0.0) / (365 * 86400)
+
+
 def _beta_of(rates: dict, code: str) -> float:
     r = (rates or {}).get(code) or {}
     try:
@@ -173,6 +191,7 @@ def actual_beta(
     rates: dict,
     fx: FX,
     index_vol: float,
+    now: datetime | None = None,
 ) -> dict | None:
     """Index exposure over net assets, with the share each position adds.
 
@@ -194,8 +213,9 @@ def actual_beta(
         if not spot:
             continue
         b = _beta_of(rates, o["underlying"])
-        years = max(int(o.get("days_to_expiry") or 0), 0) / 365
-        delta = option_delta(o["kind"], float(spot), float(o["strike"]), years, b * index_vol)
+        years = years_left(o, now)
+        at = float(o.get("settle_price") or spot)
+        delta = option_delta(o["kind"], at, float(o["strike"]), years, b * index_vol)
         sign = -1.0 if o["direction"] == "SHORT" else 1.0
         shares = sign * float(o["qty"]) * CONTRACT_SIZE * delta
         value = fx.to_base(shares * float(spot), currency_for_code(o["underlying"])) or 0.0
@@ -204,6 +224,57 @@ def actual_beta(
     for p in parts:
         p["beta_contribution"] = p["exposure"] / net_assets
     return {"beta": total / net_assets, "exposure": total, "parts": parts}
+
+
+def settle_expired(
+    options: list[dict], deals: pd.DataFrame, close_on, now: datetime | None = None
+) -> list[dict]:
+    """Options past their last close, as the exercise will book them.
+
+    Exercise goes by the regular close on the expiry date, not by a later
+    mark: TQQQ closed at 54.19 and traded at 53.98 after hours on 2026-12-21,
+    with a 54 call open. `close_on(code, day)` returns that close or None, and
+    `settle_price` carries it. A contract whose closing fill is already in
+    `deals` is settled (the broker lists it for a while longer) and dropped.
+    """
+    out = []
+    for o in options or []:
+        if years_left(o, now) > 0:
+            out.append(o)
+            continue
+        if deals is not None and not deals.empty:
+            mine = deals[deals["code"] == o["code"]]
+            booked = mine["create_time"].astype(str).str[:10] >= o["expiry"]
+            if (booked & (mine["price"].astype(float) == 0)).any():
+                continue
+        close = close_on(o["underlying"], o["expiry"])
+        if close is None:
+            out.append(o)
+            continue
+        strike = float(o["strike"])
+        itm = close > strike if o["kind"] == "CALL" else close < strike
+        out.append({**o, "settle_price": float(close), "is_itm": itm})
+    return out
+
+
+def _covering_shares(options: list[dict], now: datetime | None) -> tuple[dict, dict]:
+    """Shares behind short calls, per underlying: (still tied up, already gone).
+
+    Until the contract's last close the shares must stay to cover it, and
+    after it too while the closing price is unknown. With it, a call in the
+    money has taken them and one out of the money has not.
+    """
+    tied: dict[str, int] = {}
+    gone: dict[str, int] = {}
+    for o in options or []:
+        if o.get("kind") != "CALL" or o.get("direction") != "SHORT":
+            continue
+        shares = int(float(o["qty"]) * CONTRACT_SIZE)
+        if years_left(o, now) > 0 or o.get("settle_price") is None:
+            tied[o["underlying"]] = tied.get(o["underlying"], 0) + shares
+        elif o.get("is_itm"):
+            gone[o["underlying"]] = gone.get(o["underlying"], 0) + shares
+    return tied, gone
 
 
 def rebalance_hint(
@@ -215,11 +286,19 @@ def rebalance_hint(
     fx: FX,
     signal: str,
     signal_price: float | None = None,
+    leveraged: str | None = None,
+    prices: dict | None = None,
+    options: list[dict] | None = None,
+    now: datetime | None = None,
 ) -> list[dict]:
     """Share counts that would move the account from `actual` to `target` beta.
 
     Reducing sells the highest-beta holding first (the 3x ETF before the
-    plain one); adding buys the signal ETF itself, the 1x way back in.
+    plain one). Shares covering an open short call are not offered for sale
+    -- that would leave the call naked -- but reported as `locked`, and no
+    other holding is sold in their place. Adding buys the signal ETF until it
+    is worth 100% of net assets, then `leveraged`; `prices` quotes whatever is
+    not held, and a leg without a price has `shares` None.
     """
     gap = (target - actual) * net_assets  # index exposure to add (<0: to remove)
     rows: list[dict] = []
@@ -233,6 +312,7 @@ def rebalance_hint(
     ]
     if gap < 0:
         left = -gap
+        tied, gone = _covering_shares(options, now)
         for h in sorted(stocks, key=lambda h: -_beta_of(rates, h["code"])):
             if left <= 0:
                 break
@@ -240,42 +320,61 @@ def rebalance_hint(
             per_share = (fx.to_base(float(h["last_price"]), h.get("currency")) or 0.0) * b
             if per_share <= 0:
                 continue
-            shares = min(math.ceil(left / per_share - 1e-9), int(float(h["qty"])))
-            rows.append(
-                {
-                    "code": h["code"],
-                    "side": "卖出",
-                    "shares": shares,
-                    "price": float(h["last_price"]),
-                }
-            )
-            left -= shares * per_share
+            own = max(int(float(h["qty"])) - gone.get(h["code"], 0), 0)
+            wanted = min(math.ceil(left / per_share - 1e-9), own)
+            if wanted <= 0:
+                continue
+            shares = min(wanted, max(own - tied.get(h["code"], 0), 0))
+            row = {
+                "code": h["code"],
+                "side": "卖出",
+                "shares": shares,
+                "price": float(h["last_price"]),
+            }
+            if wanted > shares:
+                row["locked"] = wanted - shares
+            rows.append(row)
+            left -= wanted * per_share
     elif gap > 0:
         held = {h["code"]: h for h in stocks}
-        h = held.get(signal)
-        price = float(h["last_price"]) if h else signal_price
-        cur = (h.get("currency") if h else None) or currency_for_code(signal)
-        if price:
-            per_share = fx.to_base(price, cur) or 0.0
-            if per_share > 0:
-                rows.append(
-                    {
-                        "code": signal,
-                        "side": "买入",
-                        "shares": int(gap // per_share),
-                        "price": price,
-                    }
-                )
+        quotes = {signal: signal_price, **(prices or {})}
+
+        def leg(code: str, exposure: float, beta: float) -> dict:
+            h = held.get(code)
+            price = float(h["last_price"]) if h else quotes.get(code)
+            cur = (h.get("currency") if h else None) or currency_for_code(code)
+            per_share = (fx.to_base(price, cur) or 0.0) * beta if price else 0.0
+            shares = int(exposure // per_share) if per_share > 0 else None
+            return {"code": code, "side": "买入", "shares": shares, "price": price}
+
+        beta = _beta_of(rates, leveraged) if leveraged else 1.0
+        in_signal = gap
+        if beta > 1:
+            h = held.get(signal)
+            value = float(h["qty"]) * float(h["last_price"]) if h else 0.0
+            cur = (h.get("currency") if h else None) or currency_for_code(signal)
+            room = max(net_assets - (fx.to_base(value, cur) or 0.0), 0.0)
+            in_signal = min(gap, room)
+        legs = [leg(signal, in_signal, 1.0)] if in_signal > 0 else []
+        if gap > in_signal:
+            legs.append(leg(leveraged, gap - in_signal, beta))
+        rows = [r for r in legs if r["shares"] is None or r["shares"] > 0]
     return rows
 
 
-def milestone_profile(s: dict, milestone: dict | None) -> tuple[dict, bool]:
-    """The settings in force: `at_milestone` replaces `above` / `below` once
-    the net-asset milestone is reached. Returns (settings, switched)."""
-    alt = s.get("at_milestone")
-    if not alt or not milestone or not milestone.get("reached"):
+def calm_settings(s: dict) -> dict:
+    """`s` with `at_milestone` in place of the sides it names."""
+    alt = s.get("at_milestone") or {}
+    return {**s, "above": alt.get("above", s["above"]), "below": alt.get("below", s["below"])}
+
+
+def milestone_profile(s: dict, milestone: dict | None, latched: bool = False) -> tuple[dict, bool]:
+    """The settings in force: `at_milestone` applies once the net-asset
+    milestone is reached, now or (`latched`) at any time before.
+    Returns (settings, switched)."""
+    if not s.get("at_milestone") or not (latched or (milestone or {}).get("reached")):
         return s, False
-    return {**s, "above": alt["above"], "below": alt["below"]}, True
+    return calm_settings(s), True
 
 
 def split_sleeve(options: list[dict], s: dict) -> tuple[list[dict], list[dict]]:
@@ -289,7 +388,12 @@ def split_sleeve(options: list[dict], s: dict) -> tuple[list[dict], list[dict]]:
 
 
 def sleeve_summary(
-    sleeve: list[dict], rates: dict, fx: FX, index_vol: float, s: dict
+    sleeve: list[dict],
+    rates: dict,
+    fx: FX,
+    index_vol: float,
+    s: dict,
+    now: datetime | None = None,
 ) -> dict | None:
     """Cost, value, delta and time left of the sleeve's calls (base currency)."""
     if not sleeve:
@@ -303,7 +407,7 @@ def sleeve_summary(
         value = fx.to_base(float(o.get("current_price") or 0) * n, cur) or 0.0
         spot = o.get("underlying_price")
         b = _beta_of(rates, o["underlying"])
-        years = max(int(o.get("days_to_expiry") or 0), 0) / 365
+        years = years_left(o, now)
         delta = (
             option_delta("CALL", float(spot), float(o["strike"]), years, b * index_vol)
             if spot
@@ -340,7 +444,7 @@ def covered_calls(options: list[dict], hint: list[dict]) -> list[dict]:
     back means buying higher -- the pattern that cost more than the premium
     on TQQQ in 2026.
     """
-    sells = {h["code"]: h["shares"] for h in hint if h["side"] == "卖出"}
+    sells = {h["code"]: h["shares"] + h.get("locked", 0) for h in hint if h["side"] == "卖出"}
     rows = []
     for o in options or []:
         if o.get("kind") != "CALL" or o.get("direction") != "SHORT":
@@ -353,8 +457,10 @@ def covered_calls(options: list[dict], hint: list[dict]) -> list[dict]:
                 "underlying": o["underlying"],
                 "shares": shares,
                 "strike": float(o["strike"]),
+                "expiry": o.get("expiry"),
                 "days_to_expiry": o.get("days_to_expiry"),
                 "is_itm": o.get("is_itm"),
+                "settle_price": o.get("settle_price"),
                 "reducible": reducible,
                 "excess": shares - reducible,
             }

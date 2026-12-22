@@ -88,20 +88,23 @@ analysis:
   #   smtp_user: you@gmail.com
   #   keychain_service: tangxin-client
   # 杠杆规则提醒（发信设置沿用上面的 margin_alert）：QQQ 在 200 日均线上方时目标
-  # 指数杠杆 = min(2.25, 35% ÷ 20 日波动率)，下方时 = min(1.0, 20% ÷ 波动率)。
+  # 指数杠杆 = min(2.0, 30% ÷ 20 日波动率)，下方时 = min(1.25, 25% ÷ 波动率)。
+  # 加仓先买 QQQ，买到等于净资产后再买 leveraged（3 倍 ETF）；减仓先卖 3 倍 ETF，
+  # 但不会建议卖掉还在给卖出看涨期权做担保的股票。
   # ftrade leverage-check 每天同步后发一封收盘邮件；均线状态切换、实际杠杆偏离
   # 目标超过 drift、期权被行权时写在标题和最上面（设了 min_fall_to_call 时，离
   # 追保低于它也算）。ftrade market-mail 在纽约 9:35-10:30 发开盘邮件：按实时
   # 价格算今晚该加仓还是减仓。配置任意一个键即启用，没写的键用默认值：
   # leverage_rule:
   #   signal: US.QQQ
-  #   above: {vol_target: 0.35, cap: 2.25}
-  #   below: {vol_target: 0.20, cap: 1.0}
+  #   leveraged: US.TQQQ        # null = 加仓只买 signal
+  #   above: {vol_target: 0.30, cap: 2.0}
+  #   below: {vol_target: 0.25, cap: 1.25}
   #   drift: 0.5
   #   min_fall_to_call: null    # 例如 0.25；默认不按离追保发信
-  #   # 净资产达到上面 net_asset_milestone 后换用的稳健档（替换 above/below）；null 关闭
+  #   # 净资产达到过上面 net_asset_milestone 后一直用的稳健档（之后跌回去也不换回）：
+  #   # 写了哪一边就替换哪一边；null 关闭
   #   at_milestone:
-  #     above: {vol_target: 0.30, cap: 2.0}
   #     below: {vol_target: 0.15, cap: 0.75}
   #   # 买入的这些标的的看涨期权算作单独的一部分（当作本金已经亏掉）：规则按其余
   #   # 净资产计算杠杆，邮件单独列出；净资产到里程碑或离到期不到 roll_days 天时

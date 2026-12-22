@@ -144,3 +144,10 @@ def test_unknown_net_assets_is_not_read_as_hold():
     assert subject == "【ftrade·开盘】算不出｜目标 0.56x / 实际 —"
     assert "不动" not in subject and "不动" not in html
     assert "今晚：算不出" in html
+
+
+def test_open_says_when_the_shares_to_sell_cover_a_call():
+    locked = {"code": "US.TQQQ", "side": "卖出", "shares": 0, "price": 54.0, "locked": 200}
+    subject, html, text = mailview.render_open(_ev(hint=[locked]), PREVIEW, QUOTE, [], NOW)
+    assert "减仓 TQQQ｜" in subject  # no "约 0 股"
+    assert "先买回才能卖" in html and "先买回才能卖" in text

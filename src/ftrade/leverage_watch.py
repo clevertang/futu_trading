@@ -25,11 +25,13 @@ from .analysis.fx import FX
 from .analysis.leverage import (
     actual_beta,
     assignments,
+    calm_settings,
     covered_calls,
     market_state,
     milestone_profile,
     rebalance_hint,
     settings,
+    settle_expired,
     sleeve_summary,
     split_sleeve,
     target_beta,
@@ -40,6 +42,7 @@ from .storage.db import Database
 log = logging.getLogger(__name__)
 
 REGIME_KEY = "lev_rule_regime"
+MILESTONE_KEY = "lev_rule_milestone"  # date the net-asset milestone was first reached
 CLOSE_KEY = "lev_rule_close"  # one close mail per signal date
 ASSIGN_KEY = "lev_rule_assign_seen"  # create_time of the newest deal already checked
 ASSIGN_LOOKBACK_DAYS = 4  # first run only: how far back to look for assignments
@@ -67,7 +70,27 @@ def _short(code: str) -> str:
     return code.split(".", 1)[-1]
 
 
-def evaluate(cfg, db: Database) -> dict | None:
+def _close_on(db: Database, code: str, day: str) -> float | None:
+    kl = repo.klines(db, code)
+    if kl.empty:
+        return None
+    row = kl[kl["time_key"].astype(str).str[:10] == day]
+    return None if row.empty else float(row["close"].iloc[-1])
+
+
+def hint_text(h: dict) -> str:
+    """One line of the "back to target" list."""
+    name = _short(h["code"])
+    if h["shares"] is None:
+        return f"{h['side']} {name}：缺少现价，算不出股数"
+    text = f"{h['side']} {name} 约 {h['shares']} 股（现价 {h['price']:.2f}）"
+    if h.get("locked"):
+        note = f"另有 {h['locked']} 股要留给卖出的看涨期权，等它交收或先买回才能卖"
+        text = f"{text}；{note}" if h["shares"] else f"{name}：{note}"
+    return text
+
+
+def evaluate(cfg, db: Database, now: datetime | None = None) -> dict | None:
     """Everything the mail needs, computed from the main database. No writes."""
     s = settings(getattr(cfg.analysis, "leverage_rule", None))
     if s is None:
@@ -81,7 +104,28 @@ def evaluate(cfg, db: Database) -> dict | None:
     if market_state(closes, prev, s) is None:
         return {"settings": s, "error": f"{s['signal']} 日线不足 {s['ma_days']} 天"}
     rep = build_report(db, cfg, base=_report_base(cfg))
-    return evaluate_from(cfg, closes, prev, rep, repo.deals(db), db.get_state(ASSIGN_KEY))
+    prices = {}
+    if s.get("leveraged"):
+        lev = repo.klines(db, s["leveraged"])
+        if not lev.empty:
+            prices[s["leveraged"]] = float(lev["close"].iloc[-1])
+    # The daily run comes before the broker books last night's exercises.
+    deals = repo.deals(db)
+    unsettled = settle_expired(
+        rep.get("options_unsettled") or [], deals, lambda c, d: _close_on(db, c, d), now
+    )
+    rep = {**rep, "options_monitor": (rep.get("options_monitor") or []) + unsettled}
+    return evaluate_from(
+        cfg,
+        closes,
+        prev,
+        rep,
+        deals,
+        db.get_state(ASSIGN_KEY),
+        prices=prices,
+        milestone_latched=db.get_state(MILESTONE_KEY) is not None,
+        now=now,
+    )
 
 
 def evaluate_from(
@@ -91,10 +135,15 @@ def evaluate_from(
     rep: dict,
     deals: pd.DataFrame,
     assign_seen: str | None,
+    prices: dict | None = None,
+    milestone_latched: bool = False,
+    now: datetime | None = None,
 ) -> dict | None:
     """The rule's numbers from given inputs: daily closes (oldest first, the
     last one may be a live price), the previous regime, a built report and
-    the deals. The open mail feeds it live data; `evaluate` the main DB."""
+    the deals. `prices` quotes ETFs that may not be held; `now` (aware, default
+    the clock) decides whether an expiring option is still open.
+    The open mail feeds it live data; `evaluate` the main DB."""
     s = settings(getattr(cfg.analysis, "leverage_rule", None))
     if s is None:
         return None
@@ -108,11 +157,11 @@ def evaluate_from(
     holdings = (rep.get("portfolio") or {}).get("holdings_detail", [])
     net = (rep.get("equity") or {}).get("total_assets")
     rule_opts, sleeve_opts = split_sleeve(rep.get("options_monitor"), s)
-    sleeve = sleeve_summary(sleeve_opts, rates, fx, state["vol"], s)
+    sleeve = sleeve_summary(sleeve_opts, rates, fx, state["vol"], s, now=now)
     # The sleeve is written off in advance: the rule sizes the rest without it.
     net_rule = net - sleeve["value"] if net is not None and sleeve else net
-    actual = actual_beta(holdings, rule_opts, net_rule, rates, fx, state["vol"])
-    s, at_milestone = milestone_profile(s, rep.get("milestone"))
+    actual = actual_beta(holdings, rule_opts, net_rule, rates, fx, state["vol"], now=now)
+    s, at_milestone = milestone_profile(s, rep.get("milestone"), latched=milestone_latched)
     target = target_beta(state["above"], state["vol"], s)
     hint = (
         rebalance_hint(
@@ -124,6 +173,10 @@ def evaluate_from(
             fx,
             s["signal"],
             signal_price=state["close"],
+            leveraged=s.get("leveraged"),
+            prices=prices,
+            options=rule_opts,
+            now=now,
         )
         if actual
         else []
@@ -269,7 +322,10 @@ def compose(ev: dict, events: list[dict], now: datetime) -> tuple[str, str]:
         lines += ["", "【卖出的看涨期权】"]
         for c in ev["covered_calls"]:
             where = "价内" if c["is_itm"] else "价外"
-            head = f"- {_short(c['code'])}（{where}，还剩 {c['days_to_expiry']} 天）覆盖 {c['shares']} 股："
+            left = f"还剩 {c['days_to_expiry']} 天"
+            if c.get("settle_price") is not None:
+                left = f"到期日收盘 {c['settle_price']:.2f}，等券商交收"
+            head = f"- {_short(c['code'])}（{where}，{left}）覆盖 {c['shares']} 股："
             if c["excess"] == 0:
                 lines.append(head + "都在规则建议减仓的范围内，被行权等于按计划减仓。")
             else:
@@ -281,10 +337,7 @@ def compose(ev: dict, events: list[dict], now: datetime) -> tuple[str, str]:
     if act is None or abs(act - tgt) <= s["drift"]:
         lines.append(f"偏差在 ±{s['drift']:.2f}x 以内，不需要调整。")
     elif ev["hint"]:
-        lines += [
-            f"- {h['side']} {_short(h['code'])} 约 {h['shares']} 股（现价 {h['price']:.2f}）"
-            for h in ev["hint"]
-        ]
+        lines += [f"- {hint_text(h)}" for h in ev["hint"]]
         if act < tgt:
             lines.append("  加仓前请确认融资额度（初始保证金）够用。")
     else:
@@ -353,10 +406,10 @@ def _milestone_lines(ev: dict) -> list[str]:
     if not m or not s.get("at_milestone"):
         return []
     if ev.get("at_milestone"):
-        return [f"已达净资产里程碑 {m['target']:,.0f}，用稳健档：{_profile_text(s)}"]
+        return [f"已达过净资产里程碑 {m['target']:,.0f}，一直用稳健档：{_profile_text(s)}"]
     return [
         f"净资产里程碑 {m['target']:,.0f}：已完成 {m['progress_pct']:.1f}%"
-        f"（达到后换稳健档：{_profile_text(s['at_milestone'])}）"
+        f"（达到后一直用稳健档：{_profile_text(calm_settings(s))}）"
     ]
 
 
@@ -436,6 +489,10 @@ def run_leverage_check(
         log.warning("杠杆规则检查跳过：%s", ev["error"])
         _log_line(log_path, now, f"跳过：{ev['error']}")
         return 0
+
+    # Recorded whether or not the mail goes out: reached once, it stays on.
+    if ev["at_milestone"] and not dry_run and db.get_state(MILESTONE_KEY) is None:
+        db.set_state(MILESTONE_KEY, ev["state"]["date"])
 
     events = due_events(ev, db, force_summary=force_summary)
     st, act = ev["state"], ev["actual"]
