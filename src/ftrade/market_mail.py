@@ -26,7 +26,7 @@ import pandas as pd
 
 from . import charts, mailview, notify, watch
 from .analysis.leverage import settings, switch_preview
-from .leverage_watch import REGIME_KEY, evaluate_from
+from .leverage_watch import MILESTONE_KEY, REGIME_KEY, evaluate_from
 from .storage import repo
 from .storage.db import Database
 
@@ -101,7 +101,10 @@ def run_open(
     if not dry_run and (db.get_state(SENT_KEY + day) or db.get_state(HOLIDAY_KEY + day)):
         return 0
 
-    quote = gateway.get_snapshot([s["signal"]]).iloc[0].to_dict()
+    codes = [c for c in (s["signal"], s.get("leveraged")) if c]
+    quotes = {q["code"]: q for q in gateway.get_snapshot(codes).to_dict("records")}
+    quote = quotes[s["signal"]]
+    prices = {c: float(q["last_price"]) for c, q in quotes.items() if q.get("last_price")}
     quote_day = str(quote["update_time"])[:10]
     if quote_day != day:
         if not dry_run:
@@ -121,12 +124,22 @@ def run_open(
     prev_raw = db.get_state(REGIME_KEY)
     prev = None if prev_raw is None else prev_raw == "above"
     rep = watch._intraday_report(cfg, gateway, day)
-    ev = evaluate_from(cfg, closes, prev, rep, pd.DataFrame(), day)
+    ev = evaluate_from(
+        cfg,
+        closes,
+        prev,
+        rep,
+        pd.DataFrame(),
+        day,
+        prices=prices,
+        milestone_latched=db.get_state(MILESTONE_KEY) is not None,
+        now=now,
+    )
     if ev is None or "error" in ev:
         raise RuntimeError((ev or {}).get("error", "没有杠杆规则配置"))
 
     preview = switch_preview(closes, ev["state"]["above"], ev["settings"])
-    expiring = [c for c in ev["covered_calls"] if c.get("days_to_expiry") == 0]
+    expiring = [c for c in ev["covered_calls"] if c.get("expiry") == day]
     subject, html, text = mailview.render_open(ev, preview, quote, expiring, now)
     try:
         images = {"signal": charts.signal_chart(closes, ev["settings"])}

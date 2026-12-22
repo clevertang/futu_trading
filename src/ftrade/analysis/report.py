@@ -186,7 +186,8 @@ def build_report(
     a = cfg.analysis
     fx = FX(a.fx_rates, a.base_currency).rebase(base) if base else FX(a.fx_rates, a.base_currency)
 
-    pos = _drop_expired(repo.positions(db, acc_id=acc_id))
+    listed = repo.positions(db, acc_id=acc_id)
+    pos = _drop_expired(listed)
     dls = corporate.apply_actions(repo.deals(db, acc_id=acc_id), corporate.from_config(cfg))
     snaps = repo.account_snapshots(db, acc_id=acc_id)
 
@@ -236,6 +237,9 @@ def build_report(
     option_underlyings = {underlying_of(c) for c in pos.get("code", []) if underlying_of(c) != c}
     klines_by_code = {u: repo.klines(db, u) for u in option_underlyings}
     options = open_option_positions(pos, klines_by_code)
+    # Expired but still listed: the shares behind them may not have moved yet.
+    gone = set(listed.get("code", [])) - set(pos.get("code", []))
+    unsettled = [o for o in open_option_positions(listed, klines_by_code) if o["code"] in gone]
 
     acct = equity.account_equity(
         snaps, fx, a.base_currency, long_option_value=_long_option_value(pos, fx)
@@ -287,6 +291,7 @@ def build_report(
         "position_risk": per_position_risk,
         "reconciliation": reconciliation,
         "options_monitor": options,
+        "options_unsettled": unsettled,
         # Today-relative like `equity`: this year and this month to the latest
         # snapshot, whatever range the rest of the report is scoped to.
         "to_date": todate.to_date(

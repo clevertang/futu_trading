@@ -1,6 +1,7 @@
 """Leverage rule: trend/vol state, target and actual beta, and the mail cadence."""
 
 from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -32,9 +33,9 @@ def _flat_then(tail: list[float]) -> pd.Series:
 
 def test_settings_disabled_when_empty_and_merges_nested():
     assert leverage.settings({}) is None
-    s = leverage.settings({"above": {"cap": 2.0}})
-    assert s["above"] == {"vol_target": 0.35, "cap": 2.0}
-    assert s["below"]["cap"] == 1.0
+    s = leverage.settings({"above": {"cap": 1.5}})
+    assert s["above"] == {"vol_target": 0.30, "cap": 1.5}
+    assert s["below"] == {"vol_target": 0.25, "cap": 1.25}
 
 
 def test_state_needs_two_closes_past_the_band_to_switch():
@@ -69,7 +70,7 @@ def test_volatility_is_annualized_stdev_of_last_20_returns():
 
 @pytest.mark.parametrize(
     ("above", "vol", "expected"),
-    [(True, 0.20, 1.75), (True, 0.10, 2.25), (False, 0.44, 0.20 / 0.44), (False, 0.15, 1.0)],
+    [(True, 0.20, 1.5), (True, 0.10, 2.0), (False, 0.44, 0.25 / 0.44), (False, 0.15, 1.25)],
 )
 def test_target_beta(above, vol, expected):
     assert leverage.target_beta(above, vol, S) == pytest.approx(expected)
@@ -232,7 +233,7 @@ def test_first_run_records_state_and_mails_on_drift(tmp_path):
     )
     assert db.get_state("lev_rule_regime") == "above"
     assert len(out.mails) == 1 and "杠杆规则" in out.mails[0][0]
-    assert "规则目标：均线上方 → min(2.25" in out.mails[0][1]
+    assert "规则目标：均线上方 → min(2.00" in out.mails[0][1]
     # Same numbers again the same week: no second mail.
     assert (
         leverage_watch.run_leverage_check(cfg, db, NOW, sender=out, log_path=tmp_path / "l.log")
@@ -368,8 +369,9 @@ def test_milestone_switches_to_the_calmer_profile_only_once_reached():
     assert switched
     assert calm["above"] == {"vol_target": 0.30, "cap": 2.0}
     assert calm["below"] == {"vol_target": 0.15, "cap": 0.75}
-    # 25% vol above the average: min(2.0, 0.30 / 0.25) = 1.2, not min(2.25, 1.4).
-    assert leverage.target_beta(True, 0.25, calm) == pytest.approx(1.2)
+    # Reached once is enough: a later fall below the milestone changes nothing.
+    again, switched = leverage.milestone_profile(S, {"reached": False}, latched=True)
+    assert switched and again == calm
     off = leverage.settings({"at_milestone": None})
     assert leverage.milestone_profile(off, {"reached": True}) == (off, False)
 
@@ -387,7 +389,10 @@ def test_mail_names_the_profile_before_and_after_the_milestone():
 def test_at_milestone_merges_partial_overrides():
     s = leverage.settings({"at_milestone": {"below": {"cap": 0.5}}})
     assert s["at_milestone"]["below"] == {"vol_target": 0.15, "cap": 0.5}
-    assert s["at_milestone"]["above"] == {"vol_target": 0.30, "cap": 2.0}
+    assert "above" not in s["at_milestone"]  # the above-average line stays as it is
+    s = leverage.settings({"at_milestone": {"above": {"vol_target": 0.2, "cap": 1.5}}})
+    calm, _ = leverage.milestone_profile(s, {"reached": True})
+    assert calm["above"] == {"vol_target": 0.2, "cap": 1.5}
 
 
 def _short_call(qty=2, strike=54.0, itm=False):
@@ -657,3 +662,168 @@ def test_assignment_seen_after_the_close_mail_waits_for_the_next_one(tmp_path):
     leverage_watch.run_leverage_check(cfg, db, NOW, sender=out, log_path=tmp_path / "l.log")
     assert len(out.mails) == 1
     assert leverage_watch.evaluate(cfg, db)["assigned"]
+
+
+# ---------- rule v2: buy order, covered shares, expiry clock, sticky milestone ----------
+
+NY = ZoneInfo("America/New_York")
+EXPIRY_MORNING = datetime(2026, 12, 21, 9, 40, tzinfo=NY)
+EXPIRY_EVENING = datetime(2026, 12, 21, 16, 30, tzinfo=NY)
+
+
+def _expiring_call(spot=54.67, qty=2):
+    return {
+        **_short_call(qty=qty, itm=spot > 54.0),
+        "expiry": "2026-12-21",
+        "days_to_expiry": -1,  # the Tokyo date is already past it
+        "underlying_price": spot,
+    }
+
+
+def test_option_counts_by_delta_until_the_new_york_close_on_expiry_day():
+    def delta(now, spot=54.67):
+        got = leverage.actual_beta(
+            _holdings(), [_expiring_call(spot)], 26400.0, RATES, FX_USD, 0.44, now=now
+        )
+        return got["parts"][-1]["delta"]
+
+    assert 0.5 < delta(EXPIRY_MORNING) < 0.8  # near the money, undecided
+    assert delta(EXPIRY_EVENING) == 1.0
+    assert delta(EXPIRY_EVENING, spot=53.0) == 0.0
+
+
+def test_add_fills_the_signal_to_net_assets_then_buys_the_3x_etf():
+    # 10,000 net, 6,000 of QQQ held: 4,000 of room, the other 6,000 through TQQQ.
+    held = [{"code": "US.QQQ", "qty": 12, "last_price": 500.0, "currency": "USD"}]
+    kw = {"signal_price": 500.0, "leveraged": "US.TQQQ"}
+    args = (10000.0, held, RATES, FX_USD, "US.QQQ")
+    hint = leverage.rebalance_hint(0.6, 1.6, *args, prices={"US.TQQQ": 50.0}, **kw)
+    assert [(h["code"], h["side"], h["shares"]) for h in hint] == [
+        ("US.QQQ", "买入", 8),
+        ("US.TQQQ", "买入", 40),
+    ]
+    # Within the room: QQQ alone.
+    hint = leverage.rebalance_hint(0.6, 0.9, *args, prices={"US.TQQQ": 50.0}, **kw)
+    assert [(h["code"], h["shares"]) for h in hint] == [("US.QQQ", 6)]
+    # No TQQQ price: the leg is named, never dropped in silence.
+    hint = leverage.rebalance_hint(0.6, 1.6, *args, **kw)
+    assert hint[-1]["code"] == "US.TQQQ" and hint[-1]["shares"] is None
+    assert "缺少现价" in leverage_watch.hint_text(hint[-1])
+
+
+def test_cut_leaves_shares_that_cover_an_open_call():
+    args = (26400.0, _holdings(), RATES, FX_USD, "US.QQQ")
+    call = _expiring_call()
+    hint = leverage.rebalance_hint(2.5, 0.6, *args, options=[call], now=EXPIRY_MORNING)
+    # 310 wanted of 315 held, 200 cover the calls: 115 can go, and QQQ is not
+    # sold in place of the other 195.
+    assert [(h["code"], h["shares"], h["locked"]) for h in hint] == [("US.TQQQ", 115, 195)]
+    assert "买回" in leverage_watch.hint_text(hint[0])
+    (row,) = leverage.covered_calls([call], hint)
+    assert row["reducible"] == 200  # assignment would still be the planned reduction
+    # Expired, closing price unknown: still held back.
+    hint = leverage.rebalance_hint(2.5, 0.6, *args, options=[call], now=EXPIRY_EVENING)
+    assert (hint[0]["shares"], hint[0]["locked"]) == (115, 195)
+    # Expired in the money: those 200 are as good as sold, the rest comes from QQQ.
+    call = {**call, "settle_price": 54.19}
+    hint = leverage.rebalance_hint(1.4, 0.6, *args, options=[call], now=EXPIRY_EVENING)
+    assert [h["code"] for h in hint] == ["US.TQQQ", "US.QQQ"]
+    assert hint[0]["shares"] == 115 and "locked" not in hint[0]
+    # Expired worthless: nothing is tied up.
+    otm = {**_expiring_call(spot=53.0), "settle_price": 53.0}
+    hint = leverage.rebalance_hint(2.6, 0.6, *args, options=[otm], now=EXPIRY_EVENING)
+    assert hint[0]["shares"] == 315
+
+
+def test_milestone_stays_on_after_net_assets_fall_back(tmp_path):
+    cfg = _cfg(drift=50)
+    cfg.analysis.net_asset_milestone = {"amount": 1, "currency": "USD"}
+    db = _db(tmp_path, cfg, CALM_UP, WED)
+    log = tmp_path / "l.log"
+    leverage_watch.run_leverage_check(
+        cfg, db, NOW, sender=Outbox(), dry_run=True, echo=lambda _: None, log_path=log
+    )
+    assert db.get_state(leverage_watch.MILESTONE_KEY) is None  # a dry run records nothing
+    # Recorded even when the mail fails: the switch must not depend on SMTP.
+    leverage_watch.run_leverage_check(cfg, db, NOW, sender=Outbox(fail=True), log_path=log)
+    assert db.get_state(leverage_watch.MILESTONE_KEY)
+    cfg.analysis.net_asset_milestone = {"amount": 1e12, "currency": "USD"}
+    ev = leverage_watch.evaluate(cfg, db)
+    assert ev["at_milestone"] and ev["settings"]["below"]["cap"] == 0.75
+
+
+def test_sync_asks_for_the_3x_etf_klines_even_when_not_held(tmp_path):
+    cfg = _cfg()
+    db = _db(tmp_path, cfg, CALM_UP, WED)
+    asked = []
+
+    class Spy(MockGateway):
+        def get_klines(self, code, start, end):
+            asked.append(code)
+            return super().get_klines(code, start, end)
+
+    with db.tx() as conn:
+        conn.execute("DELETE FROM position_snapshots")
+        conn.execute("DELETE FROM deals")
+    SyncService(db, Spy(cfg), cfg).sync_klines()
+    assert {"US.QQQ", "US.TQQQ"} <= set(asked)
+
+
+def test_exercise_goes_by_the_expiry_close_not_the_after_hours_mark():
+    # Closed at 54.19, marked 53.98 after hours: the 54 call is exercised.
+    call = _expiring_call(spot=53.98)
+    none = pd.DataFrame(columns=["code", "trd_side", "qty", "price", "create_time"])
+    asked = []
+
+    def close_on(code, day):
+        asked.append((code, day))
+        return 54.19
+
+    (got,) = leverage.settle_expired([call], none, close_on, EXPIRY_EVENING)
+    assert asked == [("US.TQQQ", "2026-12-21")]
+    assert got["is_itm"] and got["settle_price"] == 54.19
+    beta = leverage.actual_beta(
+        _holdings(), [got], 26400.0, RATES, FX_USD, 0.44, now=EXPIRY_EVENING
+    )
+    assert beta["parts"][-1]["delta"] == 1.0
+    # Before the close the option is left alone.
+    assert leverage.settle_expired([call], none, close_on, EXPIRY_MORNING) == [call]
+    # Already booked, though the broker still lists it: counted once, in the shares.
+    booked = pd.DataFrame([_deal(call["code"], "BUY_BACK", 2, 0.0, "2026-12-22 02:05:54")])
+    assert leverage.settle_expired([call], booked, close_on, EXPIRY_EVENING) == []
+
+
+def test_close_run_keeps_shares_of_a_call_that_expired_overnight(tmp_path):
+    cfg = _cfg(drift=0.01, above={"cap": 0.1})
+    cfg.analysis.margin_rates = RATES
+    db = _db(tmp_path, cfg, CALM_UP, date(2026, 12, 21))
+    snap = "2026-12-22"  # the Tokyo morning after the expiry session
+    with db.tx() as conn:
+        conn.execute("DELETE FROM position_snapshots")
+        conn.execute("DELETE FROM deals")
+        conn.execute(
+            "DELETE FROM account_snapshots WHERE acc_id != (SELECT MIN(acc_id) FROM account_snapshots)"
+        )
+        conn.execute(
+            "UPDATE account_snapshots SET snap_date = ?, currency = 'USD', total_assets = 26500",
+            (snap,),
+        )
+        conn.execute("UPDATE sync_state SET value = ? WHERE key LIKE 'positions_date:%'", (snap,))
+        acc = conn.execute("SELECT acc_id FROM account_snapshots LIMIT 1").fetchone()[0]
+        for code, qty, price in (("US.TQQQ", 500, 53.98), ("US.TQQQ261221C54000", -2, 0.01)):
+            conn.execute(
+                "INSERT INTO position_snapshots (snap_date, acc_id, code, position_side,"
+                " currency, qty, nominal_price, cost_price, market_val, synced_at)"
+                " VALUES (?, ?, ?, ?, 'USD', ?, ?, 0.2, ?, ?)",
+                (snap, acc, code, "LONG" if qty > 0 else "SHORT", qty, price, qty * price, snap),
+            )
+        conn.execute("DELETE FROM klines WHERE code = 'US.TQQQ'")
+        conn.execute(
+            "INSERT INTO klines (code, time_key, close) VALUES ('US.TQQQ', '2026-12-21 00:00:00', 54.19)"
+        )
+    ev = leverage_watch.evaluate(cfg, db, now=datetime(2026, 12, 21, 18, 30, tzinfo=NY))
+    (call,) = [p for p in ev["actual"]["parts"] if p["code"] == "US.TQQQ261221C54000"]
+    assert call["delta"] == 1.0
+    (sell,) = [h for h in ev["hint"] if h["code"] == "US.TQQQ"]
+    # 500 listed, but 200 are gone already: never more than the other 300.
+    assert sell["side"] == "卖出" and sell["shares"] == 284

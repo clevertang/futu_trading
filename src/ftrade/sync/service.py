@@ -437,9 +437,10 @@ class SyncService:
 
     def sync_klines(self, codes: list[str] | None = None) -> int:
         if not codes:
-            # The leverage rule's signal is needed whether or not it is held.
+            # The leverage rule's ETFs are needed whether or not they are held.
             rule = getattr(self.cfg.analysis, "leverage_rule", None) or {}
-            extra = [rule.get("signal", "US.QQQ")] if rule else []
+            wanted = (rule.get("signal", "US.QQQ"), rule.get("leveraged", "US.TQQQ"))
+            extra = [c for c in wanted if c] if rule else []
             codes = quotable_codes(list(dict.fromkeys(repo.held_codes(self.db) + extra)))
         if not codes:
             return 0
