@@ -112,6 +112,9 @@ analysis:
   #   sleeve:
   #     underlyings: [US.QQQ]
   #     roll_days: 90
+  #   # 自己约定的日期：从那天起，开盘和收盘邮件的标题和顶部都会标出来，直到杠杆回到
+  #   # drift 以内，最多一周。用完删掉或改成下一个日期
+  #   review: {date: 2027-01-05, note: 按规则减仓}
 
 web:
   host: 127.0.0.1

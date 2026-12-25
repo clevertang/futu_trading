@@ -1,6 +1,6 @@
 """HTML renderers for the open and close mails."""
 
-from datetime import datetime
+from datetime import date, datetime
 
 from ftrade import leverage_watch, mailview
 from ftrade.analysis import leverage
@@ -151,3 +151,56 @@ def test_open_says_when_the_shares_to_sell_cover_a_call():
     subject, html, text = mailview.render_open(_ev(hint=[locked]), PREVIEW, QUOTE, [], NOW)
     assert "减仓 TQQQ｜" in subject  # no "约 0 股"
     assert "先买回才能卖" in html and "先买回才能卖" in text
+
+
+def _reviewed(session="2027-01-05", when="2027-01-05", **kw):
+    """An evaluation for `session` with a review date the owner set for `when`."""
+    ev = _ev(**kw)
+    ev["settings"] = leverage.settings(
+        {"review": {"date": when, "note": "圣诞窗口结束，按规则减仓"}}
+    )
+    ev["state"] = {**ev["state"], "date": session}
+    return ev
+
+
+def test_open_flags_the_review_date_in_subject_banner_and_text():
+    subject, html, text = mailview.render_open(_reviewed(), PREVIEW, QUOTE, [], NOW)
+    assert subject == "【ftrade·开盘】约定日到了｜减仓 TQQQ 约 120 股｜目标 0.56x / 实际 2.59x"
+    for part in (html, text):
+        assert "2027-01-05" in part and "圣诞窗口结束，按规则减仓" in part
+
+
+def test_close_flags_the_review_date_with_and_without_events():
+    ev = _reviewed()
+    recap, html, text = mailview.render_close(ev, [], 0.012, None, NOW)
+    assert recap.startswith("【ftrade·收盘】约定日到了｜净资产 26,893")
+    assert "圣诞窗口结束，按规则减仓" in html and "圣诞窗口结束，按规则减仓" in text
+    drift = [{"kind": "drift", "key": "k", "value": "v"}]
+    subject, _, _ = mailview.render_close(ev, drift, 0.012, None, NOW)
+    assert subject.startswith("【ftrade】约定日到了｜杠杆规则：实际 2.59x")
+
+
+def test_review_note_runs_from_its_date_for_a_week():
+    def due(session):
+        return leverage_watch.review_note(_reviewed(session=session)) is not None
+
+    assert not due("2027-01-04")
+    assert due("2027-01-05") and due("2027-01-12")
+    assert not due("2027-01-13")
+
+
+def test_review_note_stops_once_back_within_drift():
+    assert leverage_watch.review_note(_reviewed(actual=0.9)) is None
+    # Unknown leverage is not "back in line".
+    assert leverage_watch.review_note(_reviewed(actual=None, net=None)) is not None
+
+
+def test_review_date_reads_a_yaml_date():
+    assert leverage_watch.review_note(_reviewed(when=date(2027, 1, 5))) is not None
+
+
+def test_unreadable_review_date_is_said_in_the_mail_not_swallowed():
+    ev = _reviewed(session="2026-12-28", when="1月5日")
+    subject, html, _ = mailview.render_open(ev, PREVIEW, QUOTE, [], NOW)
+    assert "约定日到了" not in subject
+    assert "1月5日" in html and "YYYY-MM-DD" in html

@@ -14,7 +14,7 @@ Nothing here can trade; the mail states numbers and a share count, not orders.
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -48,6 +48,7 @@ ASSIGN_KEY = "lev_rule_assign_seen"  # create_time of the newest deal already ch
 ASSIGN_LOOKBACK_DAYS = 4  # first run only: how far back to look for assignments
 WORSE_DRIFT = 0.25  # re-mail the same week only when the gap grows this much
 WORSE_FALL = 0.05  # ... or the fall-to-call distance shrinks this much
+REVIEW_DAYS = 7  # how long after its date a review note is repeated
 
 
 def _report_base(cfg) -> str | None:
@@ -246,6 +247,32 @@ def due_events(ev: dict, db: Database, force_summary: bool = False) -> list[dict
     return out
 
 
+def review_note(ev: dict) -> dict | None:
+    """The owner's own review date (``leverage_rule.review``), once it is due.
+
+    ``{"due": bool, "text": str}``: due from that session for REVIEW_DAYS, until
+    beta is back within ``drift``. An unreadable date is reported in every mail
+    instead (not due), so a typo cannot silently lose the reminder."""
+    raw = ev["settings"].get("review")
+    if not raw:
+        return None
+    try:
+        day = date.fromisoformat(str(raw["date"]))
+    except (KeyError, TypeError, ValueError):
+        return {"due": False, "text": f"leverage_rule.review 的日期看不懂（要 YYYY-MM-DD）：{raw}"}
+    if not day <= date.fromisoformat(ev["state"]["date"]) <= day + timedelta(days=REVIEW_DAYS):
+        return None
+    act = ev["actual"]["beta"] if ev["actual"] else None
+    if act is not None and abs(act - ev["target"]) <= ev["settings"]["drift"]:
+        return None
+    return {"due": True, "text": f"你约定的日期 {day} 到了：{raw.get('note') or '按规则调整杠杆'}"}
+
+
+def flag_review(subject: str, note: dict | None) -> str:
+    """`subject` with the due review put right after its 【ftrade】 tag."""
+    return subject.replace("】", "】约定日到了｜", 1) if note and note["due"] else subject
+
+
 def compose(ev: dict, events: list[dict], now: datetime) -> tuple[str, str]:
     s, st, base = ev["settings"], ev["state"], ev["base"]
     act = ev["actual"]["beta"] if ev["actual"] else None
@@ -279,7 +306,9 @@ def compose(ev: dict, events: list[dict], now: datetime) -> tuple[str, str]:
         subject = f"【ftrade】杠杆周报：实际 {act_s} / 目标 {tgt:.2f}x"
 
     p = s["above"] if st["above"] else s["below"]
+    note = review_note(ev)
     lines = [
+        *([note["text"], ""] if note else []),
         f"行情日期：{st['date']}（纽约收盘）　发送：{now:%Y-%m-%d %H:%M}",
         "",
         "【市场状态】",
