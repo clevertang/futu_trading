@@ -17,7 +17,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from . import notify
-from .leverage_watch import _short, compose, hint_text
+from .leverage_watch import _short, compose, flag_review, hint_text, review_note
 
 NY = ZoneInfo("America/New_York")
 
@@ -268,7 +268,8 @@ def render_open(
     what = f" {_short(h['code'])}" if h else ""
     if h and h["shares"]:
         what += f" 约 {h['shares']} 股"
-    subject = f"【ftrade·开盘】{word}{what}｜目标 {tgt_s} / 实际 {act_s}"
+    note = review_note(ev)
+    subject = flag_review(f"【ftrade·开盘】{word}{what}｜目标 {tgt_s} / 实际 {act_s}", note)
 
     if h:
         detail = "；".join(hint_text(x) for x in ev["hint"])
@@ -298,6 +299,7 @@ def render_open(
     ]
     inner = (
         _header("开盘", f"{now.astimezone(NY):%Y-%m-%d %H:%M} 纽约")
+        + (_event(note["text"]) if note else "")
         + _banner(f"今晚：{word}", detail, accent)
         + _gauge(ev, accent)
         + _signal_tiles(ev, last if last else ev["state"]["close"], change)
@@ -332,7 +334,9 @@ def render_close(
         day_s = f"（{day_change * 100:+.1f}%）" if day_change is not None else ""
         subject = f"【ftrade·收盘】净资产 {net_s}{day_s}｜实际 {act_s} / 目标 {tgt_s}"
 
-    banners = ""
+    note = review_note(ev)
+    subject = flag_review(subject, note)
+    banners = _event(note["text"]) if note else ""
     if stale:
         banners += _event("数据可能不完整：今天的同步只完成了一部分")
     if real:

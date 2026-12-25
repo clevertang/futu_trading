@@ -57,6 +57,9 @@ DEFAULTS: dict = {
     # the mail tracks them on their own. Sell or roll `roll_days` before
     # expiry. None turns it off (they count like any other option).
     "sleeve": {"underlyings": ["US.QQQ"], "roll_days": 90},
+    # A date the owner set to come back to the rule: {date: 2027-01-05, note: ...}.
+    # Both mails flag it from that session on, while beta is still off target.
+    "review": None,
 }
 CONTRACT_SIZE = 100  # US equity options
 NEW_YORK = ZoneInfo("America/New_York")

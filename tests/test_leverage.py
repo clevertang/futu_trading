@@ -632,6 +632,10 @@ def test_switch_preview_from_above_looks_at_the_lower_band():
 def test_assignment_seen_after_the_close_mail_waits_for_the_next_one(tmp_path):
     cfg = _cfg(drift=50)
     db = _db(tmp_path, cfg, CALM_UP, WED)
+    # Mock deals are dated relative to today; one newer than the assignment
+    # below would already have moved the "seen" mark past it.
+    with db.tx() as conn:
+        conn.execute("DELETE FROM deals WHERE create_time >= '2026-12-16'")
     out = Outbox()
     leverage_watch.run_leverage_check(cfg, db, NOW, sender=out, log_path=tmp_path / "l.log")
     db.upsert(

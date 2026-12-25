@@ -154,7 +154,8 @@ zero rows across a multi-year pull.
   `leverage_watch` sends the daily close mail from `daily_report.sh`
   (one per session, due events on top); `market_mail` sends the open mail
   (tonight's add / reduce from live prices, 09:35-10:30 New York, through a
-  read-only quote snapshot). Both render HTML through `mailview` with PNG
+  read-only quote snapshot). Both flag `leverage_rule.review`, a date the
+  owner sets to come back to the rule. Both render HTML through `mailview` with PNG
   charts from `charts`. See `analysis.leverage_rule` in `config.example.yaml`.
 
 **`report.build_report()`** assembles all of the above into one dict — this is
