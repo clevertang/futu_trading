@@ -10,8 +10,9 @@ by numbers that match an attached image, and leave it as a **draft** on
 Xueqiu for the owner to finish and publish.
 
 Account: https://xueqiu.com/u/7394617568 (`sz_tangxin`, real-name verified).
-The owner is logged in to Xueqiu in their own Chrome; work through Claude in
-Chrome (load the `claude-in-chrome` skill first).
+The owner is logged in to Xueqiu in their own Chrome; work through the browser
+tools there (load the skill first: `claude-in-chrome` in Claude,
+`chrome-browser` in Codex).
 
 ## Hard rules
 
@@ -114,17 +115,14 @@ headline figure equals the fact sheet's.
 
 ### 5. Draft in the owner's style
 
-From the owner's 24 posts (2024-07 → 2025-05):
+**Load the global skill `xueqiu-style` before writing a word.** Wording, tone
+and paragraphs follow it (made on 2026-12-28 from the owner's 22 posts
+without AI, 2024-07 → 2025-05); the figures, labels and required sections
+follow this file. What the plan is stays the owner's to write: placeholder.
 
-- **Title**: date first, then a short plain claim.
-  `2024-11-26本周亏损20%` · `2024-11-05计划两周内清仓中概` ·
-  `美股2024-10-17操作：无操作` · `2025-05-12美股纪实`
-- **Body**: short lines, first person, no headings, no marketing tone.
-  Concrete contracts: strike, expiry, premium, what happens if exercised
-  (e.g. `卖了本周五255的call，8块钱`).
-- **Candid about losses and mistakes** (`中概确实决策失误`); do not soften.
-- Often opens with 当前持仓如下 / 昨日操作 and ends with the plan
-  (`今晚计划……`) — the plan is the owner's to write: placeholder.
+- **Title**: date first, then a short plain claim (`2024-11-26本周亏损20%`).
+- Name the concrete contracts: strike, expiry, premium, what happens if
+  exercised.
 - Images: the holdings snapshot always; the period snapshot for summaries.
 
 Per-operation skeleton:

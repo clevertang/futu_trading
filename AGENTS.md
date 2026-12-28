@@ -212,9 +212,10 @@ Documented in the README and worth preserving in any analysis work:
 - **Work on a branch, merge locally.** Since 2026-12-20 the owner does not want
   pull requests: finish on a branch, run the suite twice and the ruff checks,
   merge into `main` with `--no-ff`, push `main`, delete the branch.
-- **This file mirrors `CLAUDE.md`** for Codex, and `.agents/skills/` mirrors
-  `.claude/skills/`. Change both together; they differ only in the agent
-  named and the skill paths.
+- **This file mirrors `CLAUDE.md`** for Codex, differing only in the
+  agent named: change both together. Skills are kept once, in
+  `.claude/skills/`; `.agents/skills/` holds links to them, so write skill text
+  that fits both agents.
 - Ruff's rule set is pinned in `pyproject.toml` (`E4, E7, E9, F, I, UP, B, SIM`)
   because ruff widens its defaults between releases. The tree is `ruff format`
   clean and CI enforces `ruff format --check` on `src tests scripts`.
